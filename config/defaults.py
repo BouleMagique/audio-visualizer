@@ -156,6 +156,12 @@ SYMMETRY = 1
 POLAR = 0.0
 POLAR_REPS = 1
 POLAR_LOG = False
+# Log-polar only: how much kicks push the tunnel inward (the "zoom" on kick).
+# 0 = no kick zoom, 1 = original strength, 2 = double.
+POLAR_KICK = 1.0
+# Polar rotation angle in turns (0..1 = 0..360°). Animate it with the auto-LFO
+# ("tours" mode = continuous spin).
+POLAR_ROT = 0.0
 # Per-band gains on the energy FED TO THE EFFECT ONLY (u_bass/u_mid/u_high).
 # These NEVER touch the played-back audio — only the reactivity computation.
 BAND_GAIN_LOW  = 1.0

@@ -11,9 +11,9 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QSlider, QFileDialog, QComboBox,
     QProgressBar, QGroupBox, QFormLayout, QSizePolicy, QSpinBox, QCheckBox,
-    QColorDialog, QListWidget, QListWidgetItem, QAbstractItemView, QScrollArea,
+    QColorDialog, QListWidget, QListWidgetItem, QAbstractItemView, QScrollArea, QSplitter,
 )
-from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer
+from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer, QEvent
 from PySide6.QtGui import QColor, QGuiApplication
 
 from core.audio import AudioFile
@@ -38,7 +38,7 @@ from config.defaults import (
     TUNNEL_KICK_THRESHOLD, TUNNEL_KICK_COOLDOWN,
     NUKE_KICK_THRESHOLD, NUKE_SPEED, NUKE_LIFE, NUKE_WIDTH, NUKE_FLASH, NUKE_BG,
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
-    SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
+    SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
     PSY_SPEED, PSY_SAT, AUTO_SPEED, AUTO_AMOUNT,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
     JUL_ZOOM, JUL_BREATHE, JUL_GLOW, JUL_ROTATE, JUL_MORPH, JUL_INVERT,
@@ -174,7 +174,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Audio Visualizer")
-        self.resize(1340, 820)
+        self.resize(1440, 860)
 
         self._audio: AudioFile | None = None
         self._fft:   FFTProcessor | None = None
@@ -228,7 +228,7 @@ class MainWindow(QMainWindow):
         sb.setRange(lo, hi)
         sb.setValue(val)
         sb.setButtonSymbols(QSpinBox.NoButtons)
-        sb.setFixedWidth(58)   # tight: leaves room for slider + the "~" button on 348px panel
+        sb.setFixedWidth(58)
 
         sl.valueChanged.connect(sb.setValue)
         sb.valueChanged.connect(sl.setValue)
@@ -270,6 +270,40 @@ class MainWindow(QMainWindow):
         layout.addRow(lbl, container)
         return sl, lbl, container
 
+    def _fit_panel_width(self):
+        sc = self._panel_scroll
+        need = (sc.widget().minimumSizeHint().width()
+                + sc.verticalScrollBar().sizeHint().width()
+                + 2 * sc.frameWidth())
+        need = max(need, 300)
+        if need > sc.minimumWidth() or need < sc.minimumWidth() - 1:
+            sc.setMinimumWidth(need)
+
+    @staticmethod
+    def _compact_panel(panel: QWidget):
+        """Let the left panel shrink without clipping: a form row whose label
+        doesn't fit beside its slider drops the slider onto the next line, and
+        combo boxes stop sizing themselves to their longest entry (long device
+        names in "Source live" used to force the whole panel wider)."""
+        for form in panel.findChildren(QFormLayout):
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        for combo in panel.findChildren(QComboBox):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
+            combo.setSizePolicy(QSizePolicy.Expanding, combo.sizePolicy().verticalPolicy())
+            for i in range(combo.count()):
+                if not combo.itemData(i, Qt.ToolTipRole):
+                    combo.setItemData(i, combo.itemText(i), Qt.ToolTipRole)
+        for sl in panel.findChildren(QSlider):
+            sl.setMinimumWidth(60)
+
+    def eventFilter(self, obj, ev):
+        sc = getattr(self, "_panel_scroll", None)
+        if sc is not None and obj is sc.widget() and ev.type() == QEvent.LayoutRequest:
+            self._fit_panel_width()
+        return super().eventFilter(obj, ev)
+
     def _set_row_visible(self, row: tuple, visible: bool):
         row[1].setVisible(visible)
         row[2].setVisible(visible)
@@ -283,13 +317,23 @@ class MainWindow(QMainWindow):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(348)
-        root.addWidget(scroll)
+        scroll.setMinimumWidth(380)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # Splitter: the control panel can be widened by dragging its right edge.
+        self._splitter = QSplitter(Qt.Horizontal)
+        self._splitter.setChildrenCollapsible(False)
+        root.addWidget(self._splitter)
+        self._splitter.addWidget(scroll)
 
         panel = QWidget()
         pl = QVBoxLayout(panel)
         pl.setAlignment(Qt.AlignTop)
         scroll.setWidget(panel)
+        # Keep the panel at least as wide as its content (horizontal scroll is off,
+        # so anything narrower clips the sliders/labels). Re-evaluated whenever the
+        # layout changes (mode-dependent rows shown/hidden, font changes).
+        self._panel_scroll = scroll
+        panel.installEventFilter(self)
 
         # ── Audio ──
         ag = QGroupBox("Audio")
@@ -348,7 +392,8 @@ class MainWindow(QMainWindow):
         self._chk_out_full = QCheckBox("Plein écran")
         self._chk_out_full.setChecked(True)
         ol.addWidget(self._chk_out_full)
-        self._chk_out_pause_preview = QCheckBox("Couper la preview pendant la sortie")
+        self._chk_out_pause_preview = QCheckBox("Pause preview en sortie")
+        self._chk_out_pause_preview.setToolTip("Couper la preview pendant la sortie (économise le GPU)")
         self._chk_out_pause_preview.setChecked(True)
         self._chk_out_pause_preview.toggled.connect(
             lambda on: self._preview.set_paused(on and self._output is not None))
@@ -418,7 +463,8 @@ class MainWindow(QMainWindow):
         self._combo_blend.addItems(["Additif", "Normal"])
         self._combo_blend.currentIndexChanged.connect(self._on_params_changed)
         tf.addRow("Fusion", self._combo_blend)
-        self._chk_transparent = QCheckBox("Transparent (on voit le fond / les calques dessous)")
+        self._chk_transparent = QCheckBox("Transparent")
+        self._chk_transparent.setToolTip("On voit le fond / les calques dessous")
         self._chk_transparent.setToolTip(
             "En fusion Normale : le noir du calque devient transparent.\n"
             "Halo Sine / Halo Peaks : seule la forme est opaque (silhouettes sombres possibles).\n"
@@ -547,6 +593,12 @@ class MainWindow(QMainWindow):
         self._chk_polar_log.setChecked(POLAR_LOG)
         self._chk_polar_log.stateChanged.connect(self._on_params_changed)
         pf.addRow("", self._chk_polar_log)
+        self._row_polar_kick = self._make_slider_row(
+            pf, "Polaire log : zoom kick (×0.01)", 0, 200, int(POLAR_KICK * 100),
+            self._on_params_changed, auto=True)
+        self._row_polar_rot = self._make_slider_row(
+            pf, "Polaire rotation (°)", 0, 360, int(POLAR_ROT * 360),
+            self._on_params_changed, auto=True)
         self._row_hue = self._make_slider_row(
             pf, "Teinte (×0.01)", 0, 100, int(HUE * 100), self._on_params_changed, auto=True)
         self._chk_mirror = QCheckBox("Miroir (½ cercle = spectre entier)")
@@ -719,7 +771,8 @@ class MainWindow(QMainWindow):
             au_f, "Ampleur (×0.01)", 0, 100, int(AUTO_AMOUNT * 100), self._on_params_changed)
         self._row_auto_pause = self._make_slider_row(
             au_f, "Pause (×0.01)", 0, 100, 0, self._on_params_changed)
-        self._chk_auto_wrap = QCheckBox("Tours (boucle au lieu d'aller-retour)")
+        self._chk_auto_wrap = QCheckBox("Tours (boucle)")
+        self._chk_auto_wrap.setToolTip("Boucle au lieu d'aller-retour")
         self._chk_auto_wrap.setToolTip(
             "Chaque paramètre auto parcourt toute sa plage min→max puis reboucle.\n"
             "Sans couture pour Rotation / Teinte. Ampleur et Pause ignorées.")
@@ -890,7 +943,12 @@ class MainWindow(QMainWindow):
         self._preview = PreviewWidget()
         self._preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._preview.layer_moved.connect(self._on_layer_moved)
-        root.addWidget(self._preview)
+        self._splitter.addWidget(self._preview)
+        self._splitter.setStretchFactor(0, 0)
+        self._splitter.setStretchFactor(1, 1)
+        self._compact_panel(panel)
+        self._fit_panel_width()
+        self._splitter.setSizes([max(self._panel_scroll.minimumWidth() + 40, 400), 980])
 
         # Map each auto-capable row to the LAYER FIELD it drives (+ that field's range
         # in field units). The renderer reads layer.auto and sweeps them per frame.
@@ -906,6 +964,8 @@ class MainWindow(QMainWindow):
             (self._row_symmetry,   "symmetry",       1,   12),
             (self._row_polar,      "polar",          0.0, 1.0),
             (self._row_polar_reps, "polar_reps",     1,   8),
+            (self._row_polar_kick, "polar_kick",     0.0, 2.0),
+            (self._row_polar_rot,  "polar_rot",      0.0, 1.0),
             (self._row_hue,        "hue",            0.0, 1.0),
             (self._row_flash_intensity, "flash_intensity", 0.01, 1.0),
             (self._row_hs_points,  "halo_n_points",  16,  256),
@@ -1214,6 +1274,8 @@ class MainWindow(QMainWindow):
         self._sl(self._row_polar).setValue(int(layer.polar * 100))
         self._sl(self._row_polar_reps).setValue(layer.polar_reps)
         self._chk_polar_log.setChecked(layer.polar_log)
+        self._sl(self._row_polar_kick).setValue(int(layer.polar_kick * 100))
+        self._sl(self._row_polar_rot).setValue(int(round(layer.polar_rot * 360)))
         self._sl(self._row_hue).setValue(int(layer.hue * 100))
         self._sl(self._row_band_low).setValue(int(layer.band_gain_low * 100))
         self._sl(self._row_band_mid).setValue(int(layer.band_gain_mid * 100))
@@ -1341,6 +1403,8 @@ class MainWindow(QMainWindow):
         layer.polar = self._sl(self._row_polar).value() / 100
         layer.polar_reps = self._sl(self._row_polar_reps).value()
         layer.polar_log = self._chk_polar_log.isChecked()
+        layer.polar_kick = self._sl(self._row_polar_kick).value() / 100
+        layer.polar_rot = self._sl(self._row_polar_rot).value() / 360
         layer.hue = self._sl(self._row_hue).value() / 100
         layer.band_gain_low = self._sl(self._row_band_low).value() / 100
         layer.band_gain_mid = self._sl(self._row_band_mid).value() / 100

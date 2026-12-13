@@ -9,6 +9,8 @@ uniform int   u_out_alpha;  // 0 = opaque, 1 = shape coverage (Halo Sine/Peaks),
 uniform float u_polar;      // polar warp amount 0-1 (0 = off), all modes
 uniform int   u_polar_reps; // angular repetitions of the source around the circle
 uniform int   u_polar_log;  // 1 = log-polar (infinite tunnel, scrolls inward)
+uniform float u_polar_kick; // log-polar: kick zoom amount (0 = no zoom on kick)
+uniform float u_polar_angle;// polar rotation angle in turns (0..1)
 
 uniform int   u_num_bars;
 uniform sampler2D u_bars_tex;   // R32F 512×1, bar values (texelFetch)
@@ -142,10 +144,10 @@ vec2 polarWarp(vec2 uv) {
     if (u_polar <= 0.0) return uv;
     vec2 c = (uv - 0.5) * vec2(u_aspect, 1.0);
     float r = length(c);
-    float a = atan(c.y, c.x) / 6.28318530718 + 0.5;          // 0..1
+    float a = fract(atan(c.y, c.x) / 6.28318530718 + 0.5 + u_polar_angle); // 0..1
     float x = triWave(a * 2.0 * float(max(u_polar_reps, 1)));
     float rr = (u_polar_log == 1)
-        ? (log(r + 1e-4) * 0.8 - u_time * 0.25 - u_kick_accum * 0.6)
+        ? (log(r + 1e-4) * 0.8 - u_time * 0.25 - u_kick_accum * 0.6 * u_polar_kick)
         : r * 2.0;
     vec2 p = vec2(x, triWave(rr));
     return mix(uv, p, u_polar);

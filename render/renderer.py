@@ -360,6 +360,8 @@ class Renderer:
         self.prog["u_polar"].value = float(layer.polar)
         self.prog["u_polar_reps"].value = int(layer.polar_reps)
         self.prog["u_polar_log"].value = int(layer.polar_log)
+        self.prog["u_polar_kick"].value = float(layer.polar_kick)
+        self.prog["u_polar_angle"].value = float(layer.polar_rot)
         self.prog["u_mirror"].value = int(layer.mirror)
         self.prog["u_pal_mode"].value = int(layer.pal_mode)
         self.prog["u_halo_r_base"].value = float(layer.halo_r_base)
