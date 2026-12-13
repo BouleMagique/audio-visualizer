@@ -7,6 +7,7 @@ from typing import Callable
 from core.audio import AudioFile
 from core.fft import FFTProcessor
 from core.layer import LayerManager
+from core.beat_clock import CLOCK
 from render.renderer import Renderer
 from config.defaults import (
     RESOLUTIONS, FPS, FFT_SIZE, CQT_BINS_PER_OCTAVE,
@@ -92,7 +93,8 @@ class FFmpegExporter:
                 bars, pulse = self.fft.process(samples)
 
                 renderer.render_composition(
-                    self.lm, bars, pulse, time=frame_idx / self.fps)
+                    self.lm, bars, pulse, time=frame_idx / self.fps,
+                    beat=CLOCK.beat_for_time(frame_idx / self.fps))
                 proc.stdin.write(renderer.read_frame())
 
                 if self.progress_cb:

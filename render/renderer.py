@@ -230,7 +230,10 @@ class Renderer:
 
     # ── Composition pipeline ─────────────────────────────────────
     def render_composition(self, lm: LayerManager, bars: np.ndarray, pulse: float,
-                           time: float = 0.0) -> None:
+                           time: float = 0.0, beat: float | None = None) -> None:
+        """`beat` = position in the music (beats, from core.beat_clock) used by
+        tempo-synced LFOs. None → synced LFOs fall back to their free speed."""
+        self._beat = beat
         self.fbo.use()
         self.ctx.clear(0.0, 0.0, 0.0, 1.0)
         self._render_bg(lm.bg, pulse)
@@ -276,7 +279,7 @@ class Renderer:
     def _render_layer(self, st: LayerState, layer: Layer,
                       bars: np.ndarray, pulse: float, time: float) -> None:
         # Auto-LFO: sweep flagged fields for this frame (drives preview AND export).
-        apply_auto_lfo(layer, time)
+        apply_auto_lfo(layer, time, getattr(self, "_beat", None))
 
         spec_db = getattr(bars, "spec_db", None)
 

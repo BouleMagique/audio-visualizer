@@ -11,12 +11,13 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QSlider, QFileDialog, QComboBox,
     QProgressBar, QGroupBox, QFormLayout, QSizePolicy, QSpinBox, QCheckBox,
-    QColorDialog, QListWidget, QListWidgetItem, QAbstractItemView, QScrollArea, QSplitter,
+    QColorDialog, QListWidget, QDoubleSpinBox, QListWidgetItem, QAbstractItemView, QScrollArea, QSplitter,
 )
 from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer, QEvent
 from PySide6.QtGui import QColor, QGuiApplication
 
 from core.audio import AudioFile
+from core.beat_clock import CLOCK, LINK_AVAILABLE, QUANTUM, BPM_MIN, BPM_MAX
 from core.fft import FFTProcessor
 from core.live_input import LiveInput, list_sources, LIVE_SR
 from core.layer import Layer, LayerManager, MAX_VISUAL_LAYERS, BLEND_ADDITIVE, BLEND_NORMAL
@@ -39,7 +40,7 @@ from config.defaults import (
     NUKE_KICK_THRESHOLD, NUKE_SPEED, NUKE_LIFE, NUKE_WIDTH, NUKE_FLASH, NUKE_BG,
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
     SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
-    PSY_SPEED, PSY_SAT, AUTO_SPEED, AUTO_AMOUNT,
+    PSY_SPEED, PSY_SAT, AUTO_SPEED, AUTO_AMOUNT, AUTO_BEAT_DIVISIONS,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
     JUL_ZOOM, JUL_BREATHE, JUL_GLOW, JUL_ROTATE, JUL_MORPH, JUL_INVERT,
     EYE_PUPIL, EYE_IRIS, EYE_CRYPTS, EYE_UNDUL, EYE_WARP, EYE_SLIT,
@@ -375,6 +376,45 @@ class MainWindow(QMainWindow):
         self._live_meter.setVisible(False)
         al.addWidget(self._live_meter)
         pl.addWidget(ag)
+
+        # ── Tempo (beat clock : BPM manuel / tap, ou Ableton Link — optionnel) ──
+        tg_ = QGroupBox("Tempo")
+        tl = QVBoxLayout(tg_)
+        bpm_row = QHBoxLayout()
+        self._spin_bpm = QDoubleSpinBox()
+        self._spin_bpm.setRange(BPM_MIN, BPM_MAX)
+        self._spin_bpm.setDecimals(1)
+        self._spin_bpm.setSuffix(" BPM")
+        self._spin_bpm.setValue(CLOCK.manual_bpm)
+        self._spin_bpm.setToolTip("Tempo manuel (utilisé quand Link est coupé ou seul,\n"
+                                  "et toujours pour l'export MP4)")
+        self._spin_bpm.valueChanged.connect(CLOCK.set_bpm)
+        btn_tap = QPushButton("Tap")
+        btn_tap.setToolTip("Taper sur les temps pour régler le BPM")
+        btn_tap.clicked.connect(self._on_tap)
+        btn_one = QPushButton("1")
+        btn_one.setFixedWidth(32)
+        btn_one.setToolTip("Recaler : maintenant = temps 1 de la mesure (horloge interne)")
+        btn_one.clicked.connect(CLOCK.resync)
+        bpm_row.addWidget(self._spin_bpm, 1)
+        bpm_row.addWidget(btn_tap)
+        bpm_row.addWidget(btn_one)
+        tl.addLayout(bpm_row)
+        self._chk_link = QCheckBox("Ableton Link")
+        if LINK_AVAILABLE:
+            self._chk_link.setToolTip("Suivre le tempo et la mesure de Traktor / HeavyM\n"
+                                      "sur le réseau local (l'AV ne fait qu'écouter)")
+        else:
+            self._chk_link.setEnabled(False)
+            self._chk_link.setToolTip("Link indisponible (paquet LinkPython-extern absent)")
+        self._chk_link.toggled.connect(self._on_link_toggled)
+        tl.addWidget(self._chk_link)
+        self._lbl_tempo = QLabel("")
+        tl.addWidget(self._lbl_tempo)
+        pl.addWidget(tg_)
+        self._tempo_timer = QTimer(self)
+        self._tempo_timer.timeout.connect(self._update_tempo_status)
+        self._tempo_timer.start(50)
 
         # ── Output (projector) ──
         og = QGroupBox("Sortie")
@@ -769,6 +809,19 @@ class MainWindow(QMainWindow):
             au_f, "Vitesse (×0.01)", 5, 150, int(AUTO_SPEED * 100), self._on_params_changed)
         self._row_auto_amount = self._make_slider_row(
             au_f, "Ampleur (×0.01)", 0, 100, int(AUTO_AMOUNT * 100), self._on_params_changed)
+        self._chk_auto_sync = QCheckBox("Calé sur le tempo")
+        self._chk_auto_sync.setToolTip("Un cycle LFO = N temps de l'horloge (Link ou BPM)\n"
+                                       "au lieu de la Vitesse ; démarre sur le temps 1")
+        self._chk_auto_sync.stateChanged.connect(self._on_params_changed)
+        self._chk_auto_sync.toggled.connect(
+            lambda on: self._sl(self._row_auto_speed).setEnabled(not on))
+        au_f.addRow("", self._chk_auto_sync)
+        self._combo_auto_beats = QComboBox()
+        for label, beats in AUTO_BEAT_DIVISIONS:
+            self._combo_auto_beats.addItem(label, beats)
+        self._combo_auto_beats.setCurrentIndex(3)        # 1 mesure
+        self._combo_auto_beats.currentIndexChanged.connect(self._on_params_changed)
+        au_f.addRow("Cycle", self._combo_auto_beats)
         self._row_auto_pause = self._make_slider_row(
             au_f, "Pause (×0.01)", 0, 100, 0, self._on_params_changed)
         self._chk_auto_wrap = QCheckBox("Tours (boucle)")
@@ -1284,6 +1337,9 @@ class MainWindow(QMainWindow):
         self._sl(self._row_auto_amount).setValue(int(layer.auto_amount * 100))
         self._sl(self._row_auto_pause).setValue(int(layer.auto_pause * 100))
         self._chk_auto_wrap.setChecked(layer.auto_wrap)
+        self._chk_auto_sync.setChecked(layer.auto_sync)
+        i = self._combo_auto_beats.findData(layer.auto_beats)
+        self._combo_auto_beats.setCurrentIndex(i if i >= 0 else 3)
         for _e in self._auto_rows:                 # reflect this layer's active sweeps
             _on = _e.get("field") in layer.auto
             _e["btn"].setChecked(_on)
@@ -1413,6 +1469,8 @@ class MainWindow(QMainWindow):
         layer.auto_amount = self._sl(self._row_auto_amount).value() / 100
         layer.auto_pause = self._sl(self._row_auto_pause).value() / 100
         layer.auto_wrap = self._chk_auto_wrap.isChecked()
+        layer.auto_sync = self._chk_auto_sync.isChecked()
+        layer.auto_beats = float(self._combo_auto_beats.currentData())
         layer.mirror = self._chk_mirror.isChecked()
         layer.halo_r_base = self._sl(self._row_hs_r_base).value() / 100
         layer.halo_amplitude = self._sl(self._row_hs_amplitude).value() / 100
@@ -2006,7 +2064,43 @@ class MainWindow(QMainWindow):
         self._out_status.setText(f"{w}×{h} · {self._output.fps:.0f} i/s · "
                                  f"rendu {self._output.render_ms:.1f} ms")
 
+    # ── Tempo ────────────────────────────────────────────────────
+    def _on_tap(self):
+        bpm = CLOCK.tap()
+        if bpm is not None:
+            self._spin_bpm.blockSignals(True)
+            self._spin_bpm.setValue(bpm)
+            self._spin_bpm.blockSignals(False)
+
+    def _on_link_toggled(self, on: bool):
+        actual = CLOCK.set_link_enabled(on)
+        if actual != on:
+            self._chk_link.blockSignals(True)
+            self._chk_link.setChecked(actual)
+            self._chk_link.blockSignals(False)
+
+    def _update_tempo_status(self):
+        bpm, beat, src = CLOCK.now()
+        n = int(beat % QUANTUM)
+        dots = "".join("●" if i == n else "○" for i in range(int(QUANTUM)))
+        if src == "link":
+            peers = CLOCK.link_peers
+            txt = f"Link · {peers} pair{'s' if peers > 1 else ''} · {bpm:.1f} BPM  {dots}"
+            # Mirror the session tempo in the spin box (read-only while Link leads)
+            # so the export BPM matches what was played.
+            if abs(self._spin_bpm.value() - bpm) > 0.05:
+                self._spin_bpm.setValue(bpm)
+            self._spin_bpm.setEnabled(False)
+        else:
+            extra = " (Link : personne)" if CLOCK.link_enabled else ""
+            txt = f"Interne{extra} · {bpm:.1f} BPM  {dots}"
+            self._spin_bpm.setEnabled(True)
+        if txt != self._lbl_tempo.text():
+            self._lbl_tempo.setText(txt)
+
     def closeEvent(self, event):
+        self._tempo_timer.stop()
+        CLOCK.close()
         if self._output is not None:
             self._output.close()
         self._stop_live()

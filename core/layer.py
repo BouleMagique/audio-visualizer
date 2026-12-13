@@ -48,7 +48,7 @@ def _default_palette() -> list:
     return [list(c) for c in list(PALETTES.values())[0]]
 
 
-def apply_auto_lfo(layer, t: float) -> None:
+def apply_auto_lfo(layer, t: float, beat: float | None = None) -> None:
     """Evaluate the layer's auto-LFO sweeps at time t and write them onto its fields.
 
     Called once per frame by the renderer, so the sweep drives BOTH the live preview
@@ -59,19 +59,28 @@ def apply_auto_lfo(layer, t: float) -> None:
     `auto_wrap` = "tours": instead of a back-and-forth sine, each field ramps lo→hi
     over the full range then loops back to lo (seamless for cyclic fields such as
     rotation / hue; amount and pause are ignored in this mode).
+    `auto_sync` = tempo-synced: one LFO cycle lasts `auto_beats` beats of the beat
+    clock (Link or internal BPM) instead of a speed in Hz, and every field starts its
+    cycle on the bar (no random phase) so sweeps land on the musical grid.
     """
     if not layer.auto:
         return
     speed, amount, pause = layer.auto_speed, layer.auto_amount, layer.auto_pause
+    synced = layer.auto_sync and beat is not None
     for field_name, spec in layer.auto.items():
         lo, hi, phase = spec
+        if synced:
+            # angle such that t*speed*2 + phase == 2π * beat / period
+            ang = 2.0 * math.pi * beat / max(layer.auto_beats, 1e-3)
+        else:
+            ang = t * speed * 2.0 + phase
         if layer.auto_wrap:
-            u = ((t * speed * 2.0 + phase) / (2.0 * math.pi)) % 1.0
+            u = (ang / (2.0 * math.pi)) % 1.0
             v = lo + u * (hi - lo)
             cur = getattr(layer, field_name, None)
             setattr(layer, field_name, int(v) if isinstance(cur, int) else v)
             continue
-        s = math.sin(t * speed * 2.0 + phase)
+        s = math.sin(ang)
         if pause > 0.001:
             g = pause * 6.0
             s = math.tanh(s * g) / math.tanh(g)
@@ -122,6 +131,8 @@ class Layer:
     auto_amount: float = AUTO_AMOUNT
     auto_pause: float = 0.0
     auto_wrap: bool = False            # LFO "tours": ramp lo→hi then loop
+    auto_sync: bool = False            # LFO calé sur le tempo (beat clock) au lieu de auto_speed
+    auto_beats: float = 4.0            # durée d'un cycle LFO en temps (4 = 1 mesure)
     pal_mode: int = 0                  # 0 = amplitude, 1 = fréquence
     mirror: bool = False
     flash: bool = False

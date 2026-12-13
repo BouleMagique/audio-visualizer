@@ -16,6 +16,7 @@ from PySide6.QtOpenGL import QOpenGLWindow
 from config.defaults import NUM_BARS
 from core.layer import LayerManager
 from render.renderer import Renderer
+from core.beat_clock import CLOCK
 
 
 class OutputWindow(QOpenGLWindow):
@@ -122,7 +123,8 @@ class OutputWindow(QOpenGLWindow):
         if self._audio_provider is not None:
             self._bars, self._pulse = self._audio_provider()
         self._renderer.render_composition(self._lm, self._bars, self._pulse,
-                                          time=t0 - self._start_time)
+                                          time=t0 - self._start_time,
+                                          beat=CLOCK.now()[1])
         screen_fbo = self._ctx.detect_framebuffer(self.defaultFramebufferObject())
         self._ctx.copy_framebuffer(dst=screen_fbo, src=self._renderer.fbo)
         self._render_ms = (time.perf_counter() - t0) * 1000

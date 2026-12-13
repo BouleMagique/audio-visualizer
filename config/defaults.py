@@ -177,6 +177,11 @@ PSY_SAT   = 1.0   # global saturation post (proto `sat`)
 # Auto-LFO (proto `~` toggles): sinusoidal auto-sweep of flagged sliders.
 AUTO_SPEED  = 0.3   # LFO speed
 AUTO_AMOUNT = 0.5   # LFO amplitude as fraction of each slider's half-range
+# Tempo-synced LFO: (label, cycle length in beats). 4 beats = 1 bar.
+AUTO_BEAT_DIVISIONS = [
+    ("1/2 temps", 0.5), ("1 temps", 1.0), ("2 temps", 2.0), ("1 mesure", 4.0),
+    ("2 mesures", 8.0), ("4 mesures", 16.0), ("8 mesures", 32.0), ("16 mesures", 64.0),
+]
 
 # Mycelium (mode 12) — organic filament network
 MYC_GROWTH  = 1.0   # overall growth intensity / brightness

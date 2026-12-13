@@ -7,6 +7,7 @@ import moderngl
 from render.renderer import Renderer
 from config.defaults import NUM_BARS
 from core.layer import LayerManager
+from core.beat_clock import CLOCK
 
 
 class PreviewWidget(QOpenGLWidget):
@@ -93,7 +94,8 @@ class PreviewWidget(QOpenGLWidget):
         t = _time.perf_counter() - self._start_time
         if self._audio_provider is not None:
             self._bars, self._pulse = self._audio_provider()
-        self._renderer.render_composition(self._lm, self._bars, self._pulse, time=t)
+        self._renderer.render_composition(self._lm, self._bars, self._pulse, time=t,
+                                          beat=CLOCK.now()[1])
 
         sel = self._lm.selected()
         if sel is not None and self._show_selection:
