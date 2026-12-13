@@ -8,6 +8,7 @@ from core.audio import AudioFile
 from core.fft import FFTProcessor
 from core.layer import LayerManager
 from core.beat_clock import CLOCK
+from core.sequence import SequencePlayer
 from render.renderer import Renderer
 from config.defaults import (
     RESOLUTIONS, FPS, FFT_SIZE, CQT_BINS_PER_OCTAVE,
@@ -30,7 +31,8 @@ class FFmpegExporter:
                  bins_per_octave: int = CQT_BINS_PER_OCTAVE,
                  bg_image_path: str | None = None,
                  center_image_path: str | None = None,
-                 progress_cb: Callable[[int, int], None] = None):
+                 progress_cb: Callable[[int, int], None] = None,
+                 sequence=None):
         self.audio = audio
         self.lm = layer_manager
         self.output_dir = Path(output_dir)
@@ -39,13 +41,20 @@ class FFmpegExporter:
         self.bg_image_path = bg_image_path
         self.center_image_path = center_image_path
         self.progress_cb = progress_cb
+        # Preset timeline: (Sequence, {path: PresetData}) — presets change on the
+        # bar lines of the manual BPM, starting at the beginning of the track.
+        self.sequence = sequence
 
         self.hop_size = max(1, int(audio.sr / fps))
         self.fft = FFTProcessor(
             sr=audio.sr,
             fft_size=FFT_SIZE,
             # 512 bands while a layer draws > 256 bars (same rule as the preview)
-            num_bars=(512 if max((l.num_bars for l in layer_manager.layers), default=0)
+            # (timeline: over every preset of the sequence)
+            num_bars=(512 if max([l.num_bars for l in layer_manager.layers]
+                                 + [int(d.get("num_bars", 0)) for pd in
+                                    (sequence[1].values() if sequence else ())
+                                    for d in pd.layer_dicts], default=0)
                       > FFT_ANALYSIS_BARS else FFT_ANALYSIS_BARS),
             smoothing_decay=smoothing_decay,
             bass_split=bass_split,
@@ -87,14 +96,29 @@ class FFmpegExporter:
 
         self.fft.reset()
 
+        player = seq_presets = None
+        cur_idx = None
+        if self.sequence is not None:
+            seq, seq_presets = self.sequence
+            player = SequencePlayer(seq)
+            player.start_at_bar(0)
+
         with subprocess.Popen(self._build_ffmpeg_cmd(out_path), stdin=subprocess.PIPE) as proc:
             for frame_idx in range(self.total_frames):
                 samples = self.audio.get_frame_samples(frame_idx, self.hop_size, FFT_SIZE)
                 bars, pulse = self.fft.process(samples)
+                beat = CLOCK.beat_for_time(frame_idx / self.fps)
+
+                if player is not None:
+                    pos = player.position(beat)
+                    if pos is not None and pos.index != cur_idx:
+                        cur_idx = pos.index
+                        self._apply_preset(renderer,
+                                           seq_presets[player.seq.blocks[cur_idx].preset])
 
                 renderer.render_composition(
                     self.lm, bars, pulse, time=frame_idx / self.fps,
-                    beat=CLOCK.beat_for_time(frame_idx / self.fps))
+                    beat=beat)
                 proc.stdin.write(renderer.read_frame())
 
                 if self.progress_cb:
@@ -105,3 +129,23 @@ class FFmpegExporter:
 
         renderer.release()
         return out_path
+
+    def _apply_preset(self, renderer: Renderer, pd) -> None:
+        for l in self.lm.layers:
+            renderer.release_layer_state(l.id)
+        self.lm.layers = pd.make_layers()
+        self.lm.selected_id = self.lm.layers[0].id
+        for k, v in pd.bg.items():
+            setattr(self.lm.bg, k, v)
+        if pd.bg_path != self.bg_image_path:
+            self.bg_image_path = pd.bg_path
+            if pd.bg_path:
+                renderer.load_background(pd.bg_path)
+            else:
+                renderer.clear_background()
+        if pd.center_path != self.center_image_path:
+            self.center_image_path = pd.center_path
+            if pd.center_path:
+                renderer.load_center_image(pd.center_path)
+            else:
+                renderer.clear_center_image()

@@ -18,6 +18,9 @@ from PySide6.QtGui import QColor, QGuiApplication
 
 from core.audio import AudioFile
 from core.beat_clock import CLOCK, LINK_AVAILABLE, QUANTUM, BPM_MIN, BPM_MAX
+from core.preset import PresetData, load_preset
+from core.sequence import Sequence, SequencePlayer, Block
+from ui.timeline import TimelineStrip
 from core.fft import FFTProcessor
 from core.live_input import LiveInput, list_sources, LIVE_SR
 from core.layer import Layer, LayerManager, MAX_VISUAL_LAYERS, BLEND_ADDITIVE, BLEND_NORMAL
@@ -87,7 +90,7 @@ class ExportWorker(QObject):
     def __init__(self, audio, layer_manager, output_dir, resolution, fps,
                  smoothing_decay, bass_split, bass_split_hz,
                  use_cqt, bins_per_octave,
-                 bg_image_path, center_image_path):
+                 bg_image_path, center_image_path, sequence=None):
         super().__init__()
         self._audio = audio
         self._lm = layer_manager
@@ -97,6 +100,7 @@ class ExportWorker(QObject):
             bass_split=bass_split, bass_split_hz=bass_split_hz,
             use_cqt=use_cqt, bins_per_octave=bins_per_octave,
             bg_image_path=bg_image_path, center_image_path=center_image_path,
+            sequence=sequence,
         )
 
     def run(self):
@@ -203,6 +207,15 @@ class MainWindow(QMainWindow):
         _default = [list(c) for c in list(PALETTES.values())[0]]
         self._custom_palette_amp  = [list(c) for c in _default]
         self._custom_palette_freq = [list(c) for c in _default]
+
+        # Preset timeline (sequence of presets changed on the beat clock)
+        self._seq = Sequence()
+        self._seq_player = SequencePlayer(self._seq)
+        self._seq_cache: dict[str, PresetData] = {}
+        self._seq_current: int | None = None
+        self._seq_path: str | None = None
+        self._last_seq_blocks: list[Block] = []
+        self._seq_last_pos = None
 
         self._build_ui()
         self._refresh_live_sources()
@@ -948,6 +961,10 @@ class MainWindow(QMainWindow):
         self._combo_fps.addItems(["30", "60"])
         self._combo_fps.setCurrentText("60")
         ef.addRow("FPS", self._combo_fps)
+        self._chk_export_seq = QCheckBox("Suivre la timeline")
+        self._chk_export_seq.setToolTip("Enchaîner les presets de la timeline pendant l'export,\n"
+                                        "au BPM du groupe Tempo, à partir du début du morceau")
+        ef.addRow("", self._chk_export_seq)
         pl.addWidget(eg)
 
         self._btn_play = QPushButton("▶ Preview")
@@ -996,7 +1013,17 @@ class MainWindow(QMainWindow):
         self._preview = PreviewWidget()
         self._preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._preview.layer_moved.connect(self._on_layer_moved)
-        self._splitter.addWidget(self._preview)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(4)
+        rl.addWidget(self._preview, 1)
+        rl.addLayout(self._build_timeline_bar())
+        self._timeline = TimelineStrip(self._seq)
+        self._timeline.changed.connect(self._on_seq_edited)
+        self._timeline.jump_requested.connect(self._on_seq_jump)
+        rl.addWidget(self._timeline)
+        self._splitter.addWidget(right)
         self._splitter.setStretchFactor(0, 0)
         self._splitter.setStretchFactor(1, 1)
         self._compact_panel(panel)
@@ -1233,64 +1260,52 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            with open(path) as f:
-                data = json.load(f)
+            pd = load_preset(path)
         except Exception as e:
             self._status.setText(f"Erreur lecture preset :\n{e}")
             return
-        # Only keep keys that still exist on Layer, so older presets load gracefully.
-        valid = {f.name for f in dataclasses.fields(Layer)}
-        new_layers = []
-        for ld in data.get("layers", []):
-            clean = {k: v for k, v in ld.items() if k in valid and k != "id"}
-            try:
-                new_layers.append(Layer(**clean))
-            except Exception:
-                continue
-        if not new_layers:
-            self._status.setText("Preset vide ou invalide.")
-            return
+        self._apply_preset_data(pd)
+        self._status.setText(f"Preset chargé :\n{path}")
+
+    def _apply_preset_data(self, pd: PresetData):
+        """Replace the layer stack + global images with a (pre-parsed) preset.
+        Used by « Charger… » and by the timeline on the downbeat, so it avoids disk
+        work when it can: images already loaded are not reloaded."""
+        new_layers = pd.make_layers()
         for l in self._lm.layers:                 # free old GL state
-            self._each_view(lambda v: v.release_layer_state(l.id))
+            self._each_view(lambda v, lid=l.id: v.release_layer_state(lid))
         self._lm.layers = new_layers
         self._lm.selected_id = new_layers[0].id
 
-        bg = data.get("bg", {})
+        bg = pd.bg
         self._lm.bg.opacity = bg.get("opacity", 1.0)
         self._lm.bg.zoom_reactive = bg.get("zoom_reactive", False)
         self._lm.bg.zoom_intensity = bg.get("zoom_intensity", self._lm.bg.zoom_intensity)
-        def _resolve(p):
-            # absolute path as saved → else same file name next to the preset
-            # (portable presets) → else drop it (avoids a missing file at export)
-            if not p:
-                return None
-            if Path(p).exists():
-                return str(p)
-            cand = Path(path).parent / Path(p).name
-            return str(cand) if cand.exists() else None
 
-        bg_path = _resolve(bg.get("image_path"))
-        self._lm.bg.image_path = bg_path
-        self._bg_image_path = bg_path
-        if bg_path and Path(bg_path).exists():
-            self._bg_label.setText(Path(bg_path).name)
-            self._btn_bg_clear.setEnabled(True)
-            self._each_view(lambda v: v.load_background(bg_path))
-        else:
-            self._bg_label.setText("Aucune image")
-            self._btn_bg_clear.setEnabled(False)
-            self._each_view(lambda v: v.clear_background())
+        bg_path = pd.bg_path
+        if bg_path != self._bg_image_path:
+            self._lm.bg.image_path = bg_path
+            self._bg_image_path = bg_path
+            if bg_path:
+                self._bg_label.setText(Path(bg_path).name)
+                self._btn_bg_clear.setEnabled(True)
+                self._each_view(lambda v: v.load_background(bg_path))
+            else:
+                self._bg_label.setText("Aucune image")
+                self._btn_bg_clear.setEnabled(False)
+                self._each_view(lambda v: v.clear_background())
 
-        ctr = _resolve(data.get("center_image_path"))
-        self._center_image_path = ctr
-        if ctr and Path(ctr).exists():
-            self._center_label.setText(Path(ctr).name)
-            self._btn_ctr_clear.setEnabled(True)
-            self._each_view(lambda v: v.load_center_image(ctr))
-        else:
-            self._center_label.setText("Aucune image")
-            self._btn_ctr_clear.setEnabled(False)
-            self._each_view(lambda v: v.clear_center_image())
+        ctr = pd.center_path
+        if ctr != self._center_image_path:
+            self._center_image_path = ctr
+            if ctr:
+                self._center_label.setText(Path(ctr).name)
+                self._btn_ctr_clear.setEnabled(True)
+                self._each_view(lambda v: v.load_center_image(ctr))
+            else:
+                self._center_label.setText("Aucune image")
+                self._btn_ctr_clear.setEnabled(False)
+                self._each_view(lambda v: v.clear_center_image())
 
         self._loading = True
         self._sl(self._row_bg_opacity).setValue(int(self._lm.bg.opacity * 100))
@@ -1300,7 +1315,9 @@ class MainWindow(QMainWindow):
 
         self._refresh_layer_list()
         self._load_layer_into_ui(self._lm.selected())
-        self._status.setText(f"Preset chargé :\n{path}")
+        current = self._live_fft or self._fft       # 256 ↔ 512 analysis bands
+        if current is not None and current.num_bars != self._analysis_bars():
+            self._on_freq_changed()
 
     # ── Load / write selected layer ──────────────────────────────
     def _load_layer_into_ui(self, layer: Layer | None):
@@ -1882,6 +1899,7 @@ class MainWindow(QMainWindow):
             bins_per_octave=self._sl(self._row_cqt_bpo).value(),
             bg_image_path=self._bg_image_path,
             center_image_path=self._center_image_path,
+            sequence=self._export_sequence(),
         )
         self._export_thread = QThread()
         worker.moveToThread(self._export_thread)
@@ -2075,6 +2093,181 @@ class MainWindow(QMainWindow):
         self._out_status.setText(f"{w}×{h} · {self._output.fps:.0f} i/s · "
                                  f"rendu {self._output.render_ms:.1f} ms")
 
+    # ── Preset timeline ──────────────────────────────────────────
+    def _build_timeline_bar(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        b_add = QPushButton("+ Preset…")
+        b_add.setToolTip("Ajouter un ou plusieurs presets à la fin de la timeline")
+        b_add.clicked.connect(self._seq_add)
+        self._btn_seq_play = QPushButton("▶ Lecture")
+        self._btn_seq_play.setCheckable(True)
+        self._btn_seq_play.setToolTip("Démarre sur la prochaine mesure (temps 1)")
+        self._btn_seq_play.toggled.connect(self._seq_toggle_play)
+        b_next = QPushButton("⏭ Suivant")
+        b_next.setToolTip("Bloc suivant à la prochaine mesure")
+        b_next.clicked.connect(lambda: self._seq_player.next(CLOCK.now()[1]))
+        self._chk_seq_loop = QCheckBox("Boucle")
+        self._chk_seq_loop.setChecked(self._seq.loop)
+        self._chk_seq_loop.toggled.connect(self._seq_set_loop)
+        b_open = QPushButton("Ouvrir…")
+        b_open.clicked.connect(self._seq_open)
+        b_save = QPushButton("Sauver…")
+        b_save.clicked.connect(self._seq_save)
+        self._lbl_seq = QLabel("")
+        for w in (b_add, self._btn_seq_play, b_next, self._chk_seq_loop):
+            row.addWidget(w)
+        row.addWidget(self._lbl_seq, 1)
+        row.addWidget(b_open)
+        row.addWidget(b_save)
+        # Precise timer: checks the beat clock every 5 ms while playing, so the
+        # preset change lands right on the "1" (not up to 50 ms late).
+        self._seq_timer = QTimer(self)
+        self._seq_timer.setTimerType(Qt.PreciseTimer)
+        self._seq_timer.timeout.connect(self._seq_tick)
+        return row
+
+    def _export_sequence(self):
+        """(Sequence, {preset path: PresetData}) for the export, or None."""
+        if not self._chk_export_seq.isChecked() or not self._seq.blocks:
+            return None
+        blocks = [b for b in self._seq.blocks if self._seq_preset(b.preset)]
+        if not blocks:
+            return None
+        seq = Sequence([Block(b.preset, b.bars) for b in blocks], self._seq.loop)
+        return seq, {b.preset: self._seq_cache[b.preset] for b in blocks}
+
+    def _seq_preset(self, path: str) -> PresetData | None:
+        pd = self._seq_cache.get(path)
+        if pd is None:
+            try:
+                pd = load_preset(path)
+            except Exception as e:
+                self._status.setText(f"Preset illisible :\n{path}\n{e}")
+                return None
+            self._seq_cache[path] = pd
+        return pd
+
+    def _seq_add(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Ajouter des presets", "", "Preset JSON (*.json)")
+        for p in paths:
+            if self._seq_preset(p) is not None:
+                self._seq.blocks.append(Block(p, 8))
+        if paths:
+            self._on_seq_edited()
+
+    def _seq_set_loop(self, on: bool):
+        self._seq.loop = on
+        self._on_seq_edited()
+
+    def _on_seq_edited(self):
+        # Keep the playing block where it is (the player follows block identity).
+        beat = CLOCK.now()[1]
+        if self._seq_current is not None and self._seq_current < len(self._last_seq_blocks):
+            blk = self._last_seq_blocks[self._seq_current]
+            pos = self._seq_last_pos
+            self._seq_player.reanchor(beat, blk, pos.bar if pos else 0)
+            self._seq_current = (self._seq.blocks.index(blk)
+                                 if blk in self._seq.blocks else None)
+        self._last_seq_blocks = list(self._seq.blocks)
+        if not self._seq.blocks and self._btn_seq_play.isChecked():
+            self._btn_seq_play.setChecked(False)
+        self._timeline.update()
+        self._seq_update_label(None)
+
+    def _on_seq_jump(self, i: int):
+        for b in self._seq.blocks:                 # make sure the target is cached
+            self._seq_preset(b.preset)
+        if not self._btn_seq_play.isChecked():
+            self._btn_seq_play.blockSignals(True)
+            self._btn_seq_play.setChecked(True)
+            self._btn_seq_play.blockSignals(False)
+            self._btn_seq_play.setText("■ Stop")
+            self._seq_timer.start(5)
+        self._seq_player.jump(CLOCK.now()[1], i)
+
+    def _seq_toggle_play(self, on: bool):
+        if on:
+            if not self._seq.blocks:
+                self._btn_seq_play.setChecked(False)
+                return
+            for b in self._seq.blocks:             # preload: no disk I/O on the "1"
+                self._seq_preset(b.preset)
+            start = self._timeline.selected or 0
+            self._seq_player.start(CLOCK.now()[1], start)
+            self._seq_current = None
+            self._last_seq_blocks = list(self._seq.blocks)
+            self._seq_timer.start(5)
+            self._btn_seq_play.setText("■ Stop")
+        else:
+            self._seq_player.stop()
+            self._seq_timer.stop()
+            self._seq_current = None
+            self._btn_seq_play.setText("▶ Lecture")
+            self._timeline.set_position(None, None)
+            self._seq_update_label(None)
+
+    def _seq_tick(self):
+        beat = CLOCK.now()[1]
+        pos = self._seq_player.position(beat)
+        self._seq_last_pos = pos
+        if pos is not None and pos.index != self._seq_current:
+            pd = self._seq_preset(self._seq.blocks[pos.index].preset)
+            if pd is not None:
+                self._apply_preset_data(pd)
+            self._seq_current = pos.index
+        self._timeline.set_position(pos, self._seq_player.pending_index)
+        self._seq_update_label(pos)
+
+    def _seq_update_label(self, pos):
+        n = len(self._seq.blocks)
+        if not n:
+            txt = ""
+        elif pos is None:
+            txt = (f"{n} bloc{'s' if n > 1 else ''} · {self._seq.total_bars} mesures"
+                   + (" · départ à la prochaine mesure…" if self._seq_player.playing else ""))
+        else:
+            b = self._seq.blocks[pos.index]
+            txt = (f"{b.name} · bloc {pos.index + 1}/{n} · mesure {pos.bar + 1}/{b.bars}"
+                   + (" · fin" if pos.ended else ""))
+        if txt != self._lbl_seq.text():
+            self._lbl_seq.setText(txt)
+
+    def _seq_open(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Ouvrir une timeline", "", "Timeline (*.avseq.json *.json)")
+        if not path:
+            return
+        try:
+            seq = Sequence.load(path)
+        except Exception as e:
+            self._status.setText(f"Erreur lecture timeline :\n{e}")
+            return
+        self._btn_seq_play.setChecked(False)
+        self._seq.blocks[:] = [b for b in seq.blocks if self._seq_preset(b.preset)]
+        self._chk_seq_loop.setChecked(seq.loop)
+        self._seq_path = path
+        self._timeline.selected = None
+        self._on_seq_edited()
+        missing = len(seq.blocks) - len(self._seq.blocks)
+        self._status.setText(f"Timeline chargée :\n{path}"
+                             + (f"\n{missing} preset(s) introuvable(s)" if missing else ""))
+
+    def _seq_save(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Sauver la timeline", self._seq_path or "", "Timeline (*.avseq.json)")
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".avseq.json"
+        try:
+            self._seq.save(path)
+            self._seq_path = path
+            self._status.setText(f"Timeline sauvée :\n{path}")
+        except Exception as e:
+            self._status.setText(f"Erreur sauvegarde timeline :\n{e}")
+
     # ── Tempo ────────────────────────────────────────────────────
     def _on_tap(self):
         bpm = CLOCK.tap()
@@ -2111,6 +2304,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._tempo_timer.stop()
+        self._seq_timer.stop()
         CLOCK.close()
         if self._output is not None:
             self._output.close()
