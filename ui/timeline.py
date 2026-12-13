@@ -1,9 +1,9 @@
 """Preset timeline strip (under the preview).
 
-Blocks = (preset, length in bars), drawn with a width proportional to their length.
+Blocks = (preset, length in beats — shown in bars when whole), drawn with a width proportional to their length.
   * clic            : select           * glisser   : reorder
   * double-clic     : jump to it on the next bar
-  * clic droit      : length / duplicate / delete / jump      * Suppr : delete
+  * clic droit      : length (temps / mesures / autre) / duplicate / delete / jump      * Suppr : delete
 The widget only edits the Sequence and draws the playhead; the transport logic
 (beat clock, applying presets) lives in the main window.
 """
@@ -11,11 +11,12 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal, QRectF, QPointF
 from PySide6.QtGui import QPainter, QColor, QPen, QFont, QFontMetrics
-from PySide6.QtWidgets import QWidget, QMenu, QSizePolicy
+from PySide6.QtWidgets import QWidget, QMenu, QSizePolicy, QInputDialog
 
-from core.sequence import Sequence, Position, BAR_CHOICES
+from core.beat_clock import QUANTUM
+from core.sequence import Sequence, Position, BAR_CHOICES, BEAT_CHOICES
 
-_MIN_BAR_PX = 6
+_MIN_BEAT_PX = 3
 _PAD = 4
 _DRAG_PX = 6
 
@@ -39,15 +40,15 @@ class TimelineStrip(QWidget):
         self.setMouseTracking(True)
 
     # ── Geometry ────────────────────────────────────────────────
-    def _bar_px(self) -> float:
-        total = max(self.seq.total_bars, 1)
-        return max(_MIN_BAR_PX, (self.width() - 2 * _PAD) / total)
+    def _beat_px(self) -> float:
+        total = max(self.seq.total_beats, 1)
+        return max(_MIN_BEAT_PX, (self.width() - 2 * _PAD) / total)
 
     def _rects(self) -> list[QRectF]:
-        px, x = self._bar_px(), float(_PAD)
+        px, x = self._beat_px(), float(_PAD)
         out = []
         for b in self.seq.blocks:
-            w = b.bars * px
+            w = b.beats * px
             out.append(QRectF(x, _PAD, w - 2, self.height() - 2 * _PAD))
             x += w
         return out
@@ -92,7 +93,7 @@ class TimelineStrip(QWidget):
             p.setBrush(base)
             p.drawRoundedRect(r, 4, 4)
             if i == cur and self._pos is not None:          # progress inside the block
-                done = QRectF(r.left(), r.top(), r.width() * self._pos.block_progress(b.bars),
+                done = QRectF(r.left(), r.top(), r.width() * self._pos.block_progress(b.beats),
                               r.height())
                 p.setBrush(QColor(255, 255, 255, 40))
                 p.drawRoundedRect(done, 4, 4)
@@ -113,7 +114,7 @@ class TimelineStrip(QWidget):
             p.drawText(text_r, Qt.AlignLeft | Qt.AlignTop, name)
             p.setPen(QColor(200, 200, 210))
             p.drawText(text_r, Qt.AlignLeft | Qt.AlignBottom,
-                       fm.elidedText(f"{b.bars} m", Qt.ElideRight, int(text_r.width())))
+                       fm.elidedText(b.length_label, Qt.ElideRight, int(text_r.width())))
         if self._drop_at is not None:                       # reorder insertion marker
             rects = self._rects()
             x = (rects[self._drop_at].left() - 1 if self._drop_at < len(rects)
@@ -166,12 +167,21 @@ class TimelineStrip(QWidget):
         self.update()
         b = self.seq.blocks[i]
         m = QMenu(self)
-        dur = m.addMenu("Durée")
+        q = int(QUANTUM)
+        dur = m.addMenu(f"Durée ({b.length_label})")
+        by_bar = dur.addMenu("En mesures")
         for n in BAR_CHOICES:
-            a = dur.addAction(f"{n} mesure{'s' if n > 1 else ''}")
+            a = by_bar.addAction(f"{n} mesure{'s' if n > 1 else ''}")
             a.setCheckable(True)
-            a.setChecked(n == b.bars)
-            a.triggered.connect(lambda _=False, n=n: self.set_bars(i, n))
+            a.setChecked(n * q == b.beats)
+            a.triggered.connect(lambda _=False, n=n: self.set_beats(i, n * q))
+        by_beat = dur.addMenu("En temps")
+        for n in BEAT_CHOICES:
+            a = by_beat.addAction(f"{n} temps")
+            a.setCheckable(True)
+            a.setChecked(n == b.beats)
+            a.triggered.connect(lambda _=False, n=n: self.set_beats(i, n))
+        dur.addAction("Autre (en temps)…", lambda: self._ask_beats(i))
         m.addAction("Sauter ici (prochaine mesure)", lambda: self.jump_requested.emit(i))
         m.addAction("Dupliquer", lambda: self.duplicate(i))
         m.addSeparator()
@@ -179,15 +189,21 @@ class TimelineStrip(QWidget):
         m.exec(ev.globalPos())
 
     # ── Edits ───────────────────────────────────────────────────
-    def set_bars(self, i: int, n: int) -> None:
-        self.seq.blocks[i].bars = n
+    def _ask_beats(self, i: int) -> None:
+        n, ok = QInputDialog.getInt(self, "Durée du bloc", "Nombre de temps (4 = 1 mesure) :",
+                                    self.seq.blocks[i].beats, 1, 1024)
+        if ok:
+            self.set_beats(i, n)
+
+    def set_beats(self, i: int, n: int) -> None:
+        self.seq.blocks[i].beats = max(1, int(n))
         self.changed.emit()
         self.update()
 
     def duplicate(self, i: int) -> None:
         from core.sequence import Block
         b = self.seq.blocks[i]
-        self.seq.blocks.insert(i + 1, Block(b.preset, b.bars))
+        self.seq.blocks.insert(i + 1, Block(b.preset, b.beats))
         self.selected = i + 1
         self.changed.emit()
         self.update()

@@ -19,7 +19,7 @@ from PySide6.QtGui import QColor, QGuiApplication
 from core.audio import AudioFile
 from core.beat_clock import CLOCK, LINK_AVAILABLE, QUANTUM, BPM_MIN, BPM_MAX
 from core.preset import PresetData, load_preset
-from core.sequence import Sequence, SequencePlayer, Block
+from core.sequence import Sequence, SequencePlayer, Block, fmt_beats
 from ui.timeline import TimelineStrip
 from core.fft import FFTProcessor
 from core.live_input import LiveInput, list_sources, LIVE_SR
@@ -2134,7 +2134,7 @@ class MainWindow(QMainWindow):
         blocks = [b for b in self._seq.blocks if self._seq_preset(b.preset)]
         if not blocks:
             return None
-        seq = Sequence([Block(b.preset, b.bars) for b in blocks], self._seq.loop)
+        seq = Sequence([Block(b.preset, b.beats) for b in blocks], self._seq.loop)
         return seq, {b.preset: self._seq_cache[b.preset] for b in blocks}
 
     def _seq_preset(self, path: str) -> PresetData | None:
@@ -2153,7 +2153,7 @@ class MainWindow(QMainWindow):
             self, "Ajouter des presets", "", "Preset JSON (*.json)")
         for p in paths:
             if self._seq_preset(p) is not None:
-                self._seq.blocks.append(Block(p, 8))
+                self._seq.blocks.append(Block(p))
         if paths:
             self._on_seq_edited()
 
@@ -2167,7 +2167,7 @@ class MainWindow(QMainWindow):
         if self._seq_current is not None and self._seq_current < len(self._last_seq_blocks):
             blk = self._last_seq_blocks[self._seq_current]
             pos = self._seq_last_pos
-            self._seq_player.reanchor(beat, blk, pos.bar if pos else 0)
+            self._seq_player.reanchor(beat, blk, pos.beat if pos else 0)
             self._seq_current = (self._seq.blocks.index(blk)
                                  if blk in self._seq.blocks else None)
         self._last_seq_blocks = list(self._seq.blocks)
@@ -2225,11 +2225,14 @@ class MainWindow(QMainWindow):
         if not n:
             txt = ""
         elif pos is None:
-            txt = (f"{n} bloc{'s' if n > 1 else ''} · {self._seq.total_bars} mesures"
+            txt = (f"{n} bloc{'s' if n > 1 else ''} · {fmt_beats(self._seq.total_beats)}"
                    + (" · départ à la prochaine mesure…" if self._seq_player.playing else ""))
         else:
             b = self._seq.blocks[pos.index]
-            txt = (f"{b.name} · bloc {pos.index + 1}/{n} · mesure {pos.bar + 1}/{b.bars}"
+            q = int(QUANTUM)
+            where = (f"mesure {pos.beat // q + 1}/{b.beats // q} · temps {pos.beat % q + 1}"
+                     if b.beats % q == 0 else f"temps {pos.beat + 1}/{b.beats}")
+            txt = (f"{b.name} · bloc {pos.index + 1}/{n} · {where}"
                    + (" · fin" if pos.ended else ""))
         if txt != self._lbl_seq.text():
             self._lbl_seq.setText(txt)

@@ -101,7 +101,7 @@ class FFmpegExporter:
         if self.sequence is not None:
             seq, seq_presets = self.sequence
             player = SequencePlayer(seq)
-            player.start_at_bar(0)
+            player.start_at_beat(0)
 
         with subprocess.Popen(self._build_ffmpeg_cmd(out_path), stdin=subprocess.PIPE) as proc:
             for frame_idx in range(self.total_frames):
