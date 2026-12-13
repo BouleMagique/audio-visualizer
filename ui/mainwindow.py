@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QProgressBar, QGroupBox, QFormLayout, QSizePolicy, QSpinBox, QCheckBox,
     QColorDialog, QListWidget, QDoubleSpinBox, QListWidgetItem, QAbstractItemView, QScrollArea, QSplitter,
 )
-from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer, QEvent
+from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer, QEvent, QSettings
 from PySide6.QtGui import QColor, QGuiApplication
 
 from core.audio import AudioFile
@@ -175,7 +175,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Audio Visualizer")
-        self.resize(1440, 860)
+        self.resize(1500, 880)
 
         self._audio: AudioFile | None = None
         self._fft:   FFTProcessor | None = None
@@ -1001,7 +1001,18 @@ class MainWindow(QMainWindow):
         self._splitter.setStretchFactor(1, 1)
         self._compact_panel(panel)
         self._fit_panel_width()
-        self._splitter.setSizes([max(self._panel_scroll.minimumWidth() + 40, 400), 980])
+        # Default: wide enough that every label sits beside its slider (the
+        # panel's PREFERRED width, measured with the real fonts/DPI). Rows only
+        # fold under their label if the user drags the panel narrower than that.
+        # The width the user drags to is remembered between sessions.
+        sc = self._panel_scroll
+        fit = (sc.widget().sizeHint().width() + sc.verticalScrollBar().sizeHint().width()
+               + 2 * sc.frameWidth() + 16)
+        saved = QSettings("BouleMagique", "AudioVisualizer").value("panel_width", 0, type=int)
+        self._splitter.setSizes([max(saved or fit, sc.minimumWidth()), 980])
+        self._splitter.splitterMoved.connect(
+            lambda *_: QSettings("BouleMagique", "AudioVisualizer").setValue(
+                "panel_width", self._splitter.sizes()[0]))
 
         # Map each auto-capable row to the LAYER FIELD it drives (+ that field's range
         # in field units). The renderer reads layer.auto and sweeps them per frame.
