@@ -65,6 +65,8 @@ class FFmpegExporter:
             use_cqt=use_cqt,
             bins_per_octave=bins_per_octave,
         )
+        # Layout for the presets of a timeline that don't carry their own.
+        self._base_freq = self.fft.freq_layout()
         self.total_frames = int(np.ceil(len(audio.mono) / self.hop_size))
 
     def _build_ffmpeg_cmd(self, output_path: str) -> list[str]:
@@ -147,6 +149,7 @@ class FFmpegExporter:
             renderer.release_layer_state(l.id)
         self.lm.layers = pd.make_layers()
         self.lm.selected_id = self.lm.layers[0].id
+        self.fft.set_freq_layout(pd.freq or self._base_freq)
         for k, v in pd.bg.items():
             setattr(self.lm.bg, k, v)
         if pd.bg_path != self.bg_image_path:

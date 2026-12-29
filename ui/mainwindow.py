@@ -228,6 +228,8 @@ class MainWindow(QMainWindow):
         self._live_timer = QTimer(self)
         self._live_timer.timeout.connect(self._update_live_status)
         self._export_thread:   QThread | None = None
+        # Bar ↔ frequency layout set by hand; presets without their own go back to it.
+        self._user_freq: dict | None = None
         self._bg_image_path:     str | None = None
         self._center_image_path: str | None = None
         self._volume: float    = 1.0
@@ -766,7 +768,7 @@ class MainWindow(QMainWindow):
         pl.addWidget(pg)
 
         # ── Répartition fréquentielle (global) ──
-        fq = QGroupBox("Répartition fréquentielle (global)")
+        fq = QGroupBox("Répartition fréquentielle (tout le preset)")
         ff = QFormLayout(fq)
         self._cqt_check = QCheckBox("Mode CQT")
         self._cqt_check.stateChanged.connect(self._on_freq_mode_changed)
@@ -1320,6 +1322,7 @@ class MainWindow(QMainWindow):
                 "zoom_intensity": self._lm.bg.zoom_intensity,
             },
             "center_image_path": self._center_image_path,
+            "freq": self._freq_layout(),
             "layers": [
                 {k: v for k, v in dataclasses.asdict(l).items() if k != "id"}
                 for l in self._lm.layers
@@ -1393,9 +1396,34 @@ class MainWindow(QMainWindow):
 
         self._refresh_layer_list()
         self._load_layer_into_ui(self._lm.selected())
+        freq_changed = self._show_freq_layout(pd.freq or self._user_freq or self._freq_layout())
         current = self._live_fft or self._fft       # 256 ↔ 512 analysis bands
-        if current is not None and current.num_bars != self._analysis_bars():
-            self._on_freq_changed()
+        if current is not None and (freq_changed
+                                    or current.num_bars != self._analysis_bars()):
+            self._rebuild_fft()
+
+    def _freq_layout(self) -> dict:
+        return {"use_cqt": self._use_cqt(),
+                "bass_split": self._sl(self._row_bass_split).value() / 100,
+                "bass_split_hz": float(self._sl(self._row_bass_hz).value()),
+                "bins_per_octave": self._sl(self._row_cqt_bpo).value()}
+
+    def _show_freq_layout(self, layout: dict) -> bool:
+        """Put a layout in the controls without counting it as a manual setting.
+        → True if it differs from the current one."""
+        before = self._freq_layout()
+        if self._user_freq is None:
+            self._user_freq = before
+        if layout == before:
+            return False
+        self._loading = True
+        self._cqt_check.setChecked(layout["use_cqt"])
+        self._sl(self._row_bass_split).setValue(round(layout["bass_split"] * 100))
+        self._sl(self._row_bass_hz).setValue(round(layout["bass_split_hz"]))
+        self._sl(self._row_cqt_bpo).setValue(layout["bins_per_octave"])
+        self._loading = False
+        self._update_freq_ui(cqt=layout["use_cqt"])
+        return True
 
     # ── Load / write selected layer ──────────────────────────────
     def _load_layer_into_ui(self, layer: Layer | None):
@@ -1752,10 +1780,7 @@ class MainWindow(QMainWindow):
             **extra,
             num_bars=self._analysis_bars(),
             smoothing_decay=self._sl(self._row_smooth).value() / 100,
-            bass_split=self._sl(self._row_bass_split).value() / 100,
-            bass_split_hz=float(self._sl(self._row_bass_hz).value()),
-            use_cqt=self._use_cqt(),
-            bins_per_octave=self._sl(self._row_cqt_bpo).value(),
+            **self._freq_layout(),
         )
 
     # ── Slots ────────────────────────────────────────────────────
@@ -1857,7 +1882,7 @@ class MainWindow(QMainWindow):
             self._write_ui_to_layer(layer)
         current = self._live_fft or self._fft
         if current is not None and current.num_bars != self._analysis_bars():
-            self._on_freq_changed()     # rebuilds the file and / or live analysis
+            self._rebuild_fft()         # file and / or live analysis
 
     def _on_global_smoothing_changed(self):
         if self._loading:
@@ -1873,6 +1898,10 @@ class MainWindow(QMainWindow):
     def _on_freq_changed(self):
         if self._loading:
             return
+        self._user_freq = self._freq_layout()
+        self._rebuild_fft()
+
+    def _rebuild_fft(self):
         if self._live is not None:
             self._live_fft = self._make_live_fft()
         if self._audio:
@@ -2052,6 +2081,9 @@ class MainWindow(QMainWindow):
         self._progress.setValue(0)
         self._status.setText("Export en cours…")
 
+        sequence = self._export_sequence()
+        # A timeline applies its presets' own layouts; the others use the manual one.
+        freq = (self._user_freq if sequence else None) or self._freq_layout()
         worker = ExportWorker(
             audio=self._audio,
             layer_manager=copy.deepcopy(self._lm),
@@ -2059,13 +2091,10 @@ class MainWindow(QMainWindow):
             resolution=self._combo_res.currentData(),
             fps=int(self._combo_fps.currentText()),
             smoothing_decay=self._sl(self._row_smooth).value() / 100,
-            bass_split=self._sl(self._row_bass_split).value() / 100,
-            bass_split_hz=float(self._sl(self._row_bass_hz).value()),
-            use_cqt=self._use_cqt(),
-            bins_per_octave=self._sl(self._row_cqt_bpo).value(),
+            **freq,
             bg_image_path=self._bg_image_path,
             center_image_path=self._center_image_path,
-            sequence=self._export_sequence(),
+            sequence=sequence,
             aspect=self._aspect(),
         )
         self._export_thread = QThread()

@@ -22,6 +22,7 @@ class PresetData:
     bg: dict = field(default_factory=dict)  # opacity / zoom_reactive / zoom_intensity
     bg_path: str | None = None              # resolved background image (or None)
     center_path: str | None = None          # resolved centre image (or None)
+    freq: dict | None = None                # bar ↔ frequency layout (None: older preset)
 
     @property
     def name(self) -> str:
@@ -31,6 +32,16 @@ class PresetData:
         """New Layer objects every call: the LFO writes into layer fields, so and
         the UI edits the nested LFO dicts, so two uses must never share anything."""
         return [Layer(**copy.deepcopy(d)) for d in self.layer_dicts]
+
+
+def _read_freq(raw) -> dict | None:
+    """Validated {use_cqt, bass_split, bass_split_hz, bins_per_octave} (FFTProcessor args)."""
+    try:
+        return {"use_cqt": bool(raw["use_cqt"]), "bass_split": float(raw["bass_split"]),
+                "bass_split_hz": float(raw["bass_split_hz"]),
+                "bins_per_octave": int(raw["bins_per_octave"])}
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _resolve(p, preset_path: str) -> str | None:
@@ -68,4 +79,5 @@ def load_preset(path: str) -> PresetData:
         bg={k: bg[k] for k in ("opacity", "zoom_reactive", "zoom_intensity") if k in bg},
         bg_path=_resolve(bg.get("image_path"), path),
         center_path=_resolve(data.get("center_image_path"), path),
+        freq=_read_freq(data.get("freq")),
     )

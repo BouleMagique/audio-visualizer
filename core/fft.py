@@ -47,12 +47,26 @@ class FFTProcessor:
 
         self.window = hann(fft_size, sym=False).astype(np.float32)
         self._smoothed = np.zeros(num_bars, dtype=np.float32)
-        if use_cqt:
+        self._build_bins()
+        self._build_spec_matrix()
+
+    def _build_bins(self):
+        if self.use_cqt:
             self._build_cqt_bins()
         else:
             self._build_log_bins()
-        self._pack_bin_ranges(fft_size // 2 + 1)
-        self._build_spec_matrix()
+        self._pack_bin_ranges(self.fft_size // 2 + 1)
+
+    def freq_layout(self) -> dict:
+        return {"use_cqt": self.use_cqt, "bass_split": self.bass_split,
+                "bass_split_hz": self.bass_split_hz, "bins_per_octave": self.bins_per_octave}
+
+    def set_freq_layout(self, layout: dict) -> None:
+        """Change how frequencies are spread over the bars (same thread as process())."""
+        if layout != self.freq_layout():
+            for k, v in layout.items():
+                setattr(self, k, v)
+            self._build_bins()
 
     def _build_spec_matrix(self):
         nb = self.fft_size // 2 + 1
