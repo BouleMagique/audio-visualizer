@@ -1842,6 +1842,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._status.setText(f"Impossible de lire le fichier : {e}")
             return
+        self._montage_flush()           # pending edits belong to the previous file
         self._unload_audio()
         self._audio  = audio
         self._fft    = self._make_fft()
@@ -2439,6 +2440,12 @@ class MainWindow(QMainWindow):
         key = zlib.crc32(str(Path(audio_path).resolve()).encode())
         return base / "montages" / f"{Path(audio_path).stem}_{key:08x}.json"
 
+    def _montage_flush(self):
+        """Write a pending autosave now. Must run while self._audio is still its file."""
+        if self._montage_save_timer.isActive():
+            self._montage_save_timer.stop()
+            self._montage_autosave()
+
     def _montage_autosave(self):
         if self._audio is None:
             return
@@ -2458,9 +2465,6 @@ class MainWindow(QMainWindow):
         self._update_montage_label()
 
     def _montage_load_for(self, path: str, audio: AudioFile):
-        if self._montage_save_timer.isActive():          # flush the previous file's edits
-            self._montage_save_timer.stop()
-            self._montage_autosave()
         self._mview.set_audio(audio.mono, audio.sr, audio.duration)
         clips = []
         auto = self._montage_autosave_path(path)

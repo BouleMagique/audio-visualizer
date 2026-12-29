@@ -246,11 +246,12 @@ class Renderer:
         self._tex_cache[key] = hit                  # most recent last
         while len(self._tex_cache) > self._TEX_CACHE_MAX:
             old_key = next(iter(self._tex_cache))
-            old_tex = self._tex_cache.pop(old_key)[0]
+            old = self._tex_cache.pop(old_key)
+            old_tex = old[0]
             if old_tex is not self._bg_texture and old_tex is not self._center_texture:
                 old_tex.release()
             else:                                   # in use: keep it, evict later
-                self._tex_cache[old_key] = (old_tex, 1.0)
+                self._tex_cache[old_key] = old
                 break
         return hit
 
