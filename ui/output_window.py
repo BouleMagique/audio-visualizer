@@ -13,7 +13,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtOpenGL import QOpenGLWindow
 
-from config.defaults import NUM_BARS
+from config.defaults import NUM_BARS, fit_rect
 from core.layer import LayerManager
 from render.renderer import Renderer
 from core.beat_clock import CLOCK
@@ -23,7 +23,7 @@ class OutputWindow(QOpenGLWindow):
     closed = Signal()
 
     def __init__(self, lm: LayerManager, bg_path: str | None = None,
-                 center_path: str | None = None):
+                 center_path: str | None = None, aspect: float | None = None):
         super().__init__()
         fmt = QSurfaceFormat(QSurfaceFormat.defaultFormat())
         fmt.setSwapInterval(1)
@@ -34,6 +34,7 @@ class OutputWindow(QOpenGLWindow):
         self._lm = lm
         self._bg_path = bg_path
         self._center_path = center_path
+        self._aspect = aspect               # canvas format, None = whole window
         self._renderer: Renderer | None = None
         self._ctx: moderngl.Context | None = None
         self._bars = np.zeros(NUM_BARS, dtype=np.float32)
@@ -53,6 +54,18 @@ class OutputWindow(QOpenGLWindow):
     def update_audio_data(self, bars: np.ndarray, pulse: float):
         self._bars = bars
         self._pulse = pulse
+
+    def preload_images(self, items):
+        """Decode + upload preset images ahead of time [(path, 'RGB'|'RGBA')]."""
+        if not self._renderer:
+            return
+        self.makeCurrent()
+        for path, mode in items:
+            try:
+                self._renderer.preload_image(path, mode)
+            except Exception:
+                pass
+        self.doneCurrent()
 
     def load_background(self, path: str):
         self._bg_path = path
@@ -102,9 +115,19 @@ class OutputWindow(QOpenGLWindow):
         r = self.devicePixelRatio()
         return max(1, int(self.width() * r)), max(1, int(self.height() * r))
 
+    def _canvas_rect(self) -> tuple[int, int, int, int]:
+        return fit_rect(*self._pixel_size(), self._aspect)
+
+    def set_aspect(self, aspect: float | None):
+        self._aspect = aspect
+        if self._renderer:
+            self.makeCurrent()
+            self._renderer.resize(*self._canvas_rect()[2:])
+            self.doneCurrent()
+
     def initializeGL(self):
         self._ctx = moderngl.create_context()
-        self._renderer = Renderer(*self._pixel_size(), ctx=self._ctx)
+        self._renderer = Renderer(*self._canvas_rect()[2:], ctx=self._ctx)
         if self._bg_path:
             self._renderer.load_background(self._bg_path)
         if self._center_path:
@@ -112,7 +135,7 @@ class OutputWindow(QOpenGLWindow):
 
     def resizeGL(self, w: int, h: int):
         if self._renderer:
-            self._renderer.resize(*self._pixel_size())
+            self._renderer.resize(*self._canvas_rect()[2:])
 
     def paintGL(self):
         if not self._renderer:
@@ -126,7 +149,7 @@ class OutputWindow(QOpenGLWindow):
                                           time=t0 - self._start_time,
                                           beat=CLOCK.now()[1])
         screen_fbo = self._ctx.detect_framebuffer(self.defaultFramebufferObject())
-        self._ctx.copy_framebuffer(dst=screen_fbo, src=self._renderer.fbo)
+        self._renderer.present(screen_fbo, self._pixel_size(), self._canvas_rect())
         self._render_ms = (time.perf_counter() - t0) * 1000
         self._frame_times.append(t0)
 

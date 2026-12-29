@@ -15,6 +15,27 @@ RESOLUTIONS = {
     "4K": (3840, 2160),
 }
 
+# Canvas format (preview, output window, export). None = follow the window; the
+# export then uses the 16:9 sizes above. 4:3 keeps the height of each resolution.
+FORMATS = {
+    "Auto (écran)": None,
+    "16:9": 16 / 9,
+    "4:3": 4 / 3,
+}
+
+
+def export_size(resolution: str, aspect: float | None = None) -> tuple[int, int]:
+    w, h = RESOLUTIONS[resolution]
+    return (w, h) if aspect is None else (2 * round(h * aspect / 2), h)
+
+
+def fit_rect(w: int, h: int, aspect: float | None) -> tuple[int, int, int, int]:
+    """Largest centred (x, y, w, h) of that aspect in a w×h window (None = all of it)."""
+    if aspect is None:
+        return 0, 0, w, h
+    fw, fh = min(w, max(1, round(h * aspect))), min(h, max(1, round(w / aspect)))
+    return (w - fw) // 2, (h - fh) // 2, fw, fh
+
 # Each palette: list of 5 RGB tuples (float 0-1), from low to high amplitude
 PALETTES = {
     "Violet / Magenta": [

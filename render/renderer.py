@@ -5,6 +5,7 @@ import numpy as np
 from collections import deque
 from pathlib import Path
 from PIL import Image
+from render.images import open_image
 from config.defaults import (
     CIRCLE_RADIUS_RATIO, BAR_WIDTH, PALETTES, SENSITIVITY,
 )
@@ -116,6 +117,7 @@ class Renderer:
         self.width = width
         self.height = height
         self._bg_texture: moderngl.Texture | None = None
+        self._tex_cache: dict = {}                  # (path, mode) -> (texture, aspect)
         self._bg_img_aspect: float = 1.0
         self._center_texture: moderngl.Texture | None = None
 
@@ -148,6 +150,16 @@ class Renderer:
             vertex_shader=_load_shader("radial.vert"),
             fragment_shader=_load_shader("bg.frag"),
         )
+        self.present_prog = self.ctx.program(
+            vertex_shader=_load_shader("radial.vert").replace("v_uv0", "v_uv"),
+            fragment_shader=(
+                "#version 330 core\n"
+                "in vec2 v_uv;\n"
+                "out vec4 fragColor;\n"
+                "uniform sampler2D u_tex;\n"
+                "void main() { fragColor = vec4(texture(u_tex, v_uv).rgb, 1.0); }\n"
+            ),
+        )
         self.line_prog = self.ctx.program(
             vertex_shader=_load_shader("composite.vert"),
             fragment_shader=(
@@ -169,6 +181,8 @@ class Renderer:
         self.vao           = self.ctx.simple_vertex_array(self.prog, self.vbo, "in_position")
         self.composite_vao = self.ctx.simple_vertex_array(self.composite_prog, self.vbo, "in_position")
         self.bg_vao        = self.ctx.simple_vertex_array(self.bg_prog, self.vbo, "in_position")
+
+        self.present_vao   = self.ctx.simple_vertex_array(self.present_prog, self.vbo, "in_position")
 
         # Line-loop quad (CCW order) for the selection outline
         line_verts = np.array([
@@ -201,32 +215,46 @@ class Renderer:
             st.release()
 
     # ── Image management (global bg + center) ────────────────────
+    _TEX_CACHE_MAX = 8
+
+    def _image_texture(self, path: str, mode: str):
+        """(texture, aspect) for an image file, kept in a small cache: a timeline that
+        alternates presets must not re-decode + re-upload a PNG on every downbeat."""
+        key = (path, mode)
+        hit = self._tex_cache.pop(key, None)
+        if hit is None:
+            img = open_image(path, mode).transpose(Image.FLIP_TOP_BOTTOM)
+            tex = self.ctx.texture(img.size, len(mode), img.tobytes())
+            tex.build_mipmaps()
+            tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+            hit = (tex, img.size[0] / max(img.size[1], 1))
+        self._tex_cache[key] = hit                  # most recent last
+        while len(self._tex_cache) > self._TEX_CACHE_MAX:
+            old_key = next(iter(self._tex_cache))
+            old_tex = self._tex_cache.pop(old_key)[0]
+            if old_tex is not self._bg_texture and old_tex is not self._center_texture:
+                old_tex.release()
+            else:                                   # in use: keep it, evict later
+                self._tex_cache[old_key] = (old_tex, 1.0)
+                break
+        return hit
+
+    def preload_image(self, path: str, mode: str) -> None:
+        """Warm the cache without changing what is displayed."""
+        if (path, mode) not in self._tex_cache and len(self._tex_cache) < self._TEX_CACHE_MAX:
+            self._image_texture(path, mode)
+
     def load_background(self, path: str) -> None:
-        if self._bg_texture:
-            self._bg_texture.release()
-        img = Image.open(path).convert("RGB").transpose(Image.FLIP_TOP_BOTTOM)
-        self._bg_img_aspect = img.size[0] / max(img.size[1], 1)
-        self._bg_texture = self.ctx.texture(img.size, 3, img.tobytes())
-        self._bg_texture.build_mipmaps()
-        self._bg_texture.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+        self._bg_texture, self._bg_img_aspect = self._image_texture(path, "RGB")
 
     def clear_background(self) -> None:
-        if self._bg_texture:
-            self._bg_texture.release()
-            self._bg_texture = None
+        self._bg_texture = None                     # stays cached
 
     def load_center_image(self, path: str) -> None:
-        if self._center_texture:
-            self._center_texture.release()
-        img = Image.open(path).convert("RGBA").transpose(Image.FLIP_TOP_BOTTOM)
-        self._center_texture = self.ctx.texture(img.size, 4, img.tobytes())
-        self._center_texture.build_mipmaps()
-        self._center_texture.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+        self._center_texture, _ = self._image_texture(path, "RGBA")
 
     def clear_center_image(self) -> None:
-        if self._center_texture:
-            self._center_texture.release()
-            self._center_texture = None
+        self._center_texture = None
 
     # ── Composition pipeline ─────────────────────────────────────
     def render_composition(self, lm: LayerManager, bars: np.ndarray, pulse: float,
@@ -808,6 +836,22 @@ class Renderer:
         self.line_vao.render(moderngl.LINE_LOOP)
 
     # ── Output ───────────────────────────────────────────────────
+    def present(self, dst: moderngl.Framebuffer, size: tuple[int, int],
+                rect: tuple[int, int, int, int]) -> None:
+        """Show the composition in `rect` (x, y, w, h) of a window framebuffer of
+        `size` pixels, black bars around it."""
+        if rect == (0, 0, *size) and (self.width, self.height) == size:
+            self.ctx.copy_framebuffer(dst=dst, src=self.fbo)
+            return
+        dst.use()
+        self.ctx.viewport = (0, 0, *size)
+        self.ctx.clear(0.0, 0.0, 0.0, 1.0)
+        self.ctx.viewport = rect
+        self.ctx.disable(moderngl.BLEND)
+        self.fbo.color_attachments[0].use(location=0)
+        self.present_prog["u_tex"].value = 0
+        self.present_vao.render(moderngl.TRIANGLE_STRIP)
+
     def read_frame(self) -> bytes:
         raw = self.fbo.read(components=3)
         pixels = np.frombuffer(raw, dtype=np.uint8).reshape(self.height, self.width, 3)
@@ -817,12 +861,14 @@ class Renderer:
         for st in self._states.values():
             st.release()
         self._states.clear()
-        if self._bg_texture:
-            self._bg_texture.release()
-        if self._center_texture:
-            self._center_texture.release()
+        for tex, _ in self._tex_cache.values():
+            tex.release()
+        self._tex_cache.clear()
+        self._bg_texture = self._center_texture = None
         self._bars_tex.release()
         self.vao.release()
+        self.present_vao.release()
+        self.present_prog.release()
         self.composite_vao.release()
         self.bg_vao.release()
         self.line_vao.release()

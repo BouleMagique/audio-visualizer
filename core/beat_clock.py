@@ -1,6 +1,8 @@
 """Beat clock — where we are in the music (BPM + beat position), for tempo-synced effects.
 
-Two sources, Link being strictly OPTIONAL:
+Three sources, by priority (Link being strictly OPTIONAL):
+  * file      : tempo map of the loaded track (core.tempo, analysed at load), read
+    at the playhead — beats follow the music across pause and seek.
   * internal  : manual BPM (spin box / tap tempo), free-running on the wall clock.
   * Ableton Link : follows the tempo and bar phase of the session (Traktor, HeavyM…)
     over the local network. Needs the `LinkPython-extern` package (`import link`);
@@ -10,7 +12,8 @@ Two sources, Link being strictly OPTIONAL:
 The AV only LISTENS: it never pushes a tempo change into the session.
 
 Export (offline, frame by frame) never uses the wall clock or Link: the beat is
-derived from the track time and the manual BPM, so renders are reproducible.
+derived from the track time and the tempo map (or the manual BPM), so renders are
+reproducible.
 """
 from __future__ import annotations
 
@@ -36,6 +39,13 @@ class BeatClock:
         self._anchor_beat = 0.0
         self._taps: list[float] = []
         self._link = None
+        # File source: tempo map of the loaded track + a function giving the playhead
+        # (seconds). Leads the clock when enabled: beats follow the music, also
+        # across pause and seek.
+        self._file_map = None
+        self._file_pos = None
+        self._file_offset = 0.0         # whole beats, moved by resync() to set the "1"
+        self.file_enabled = True
 
     # ── Manual tempo ────────────────────────────────────────────
     @property
@@ -66,7 +76,12 @@ class BeatClock:
         return self._bpm
 
     def resync(self) -> None:
-        """Restart the internal bar at beat 1 now (manual phase alignment)."""
+        """Restart the internal bar at beat 1 now (manual phase alignment).
+        Following a file: the nearest detected beat becomes the "1" of the bar."""
+        f = self._file_session()
+        if f is not None:
+            self._file_offset -= round(f[1]) % QUANTUM
+            return
         self._anchor_t = time.perf_counter()
         self._anchor_beat = 0.0
 
@@ -99,19 +114,43 @@ class BeatClock:
         now = self._link.clock().micros()
         return s.tempo(), s.beatAtTime(now, QUANTUM)
 
+    # ── File ────────────────────────────────────────────────────
+    def set_file(self, tempo_map, position_fn) -> None:
+        self._file_map, self._file_pos, self._file_offset = tempo_map, position_fn, 0.0
+
+    def clear_file(self) -> None:
+        self._file_map = self._file_pos = None
+        self._file_offset = 0.0
+
+    @property
+    def file_map(self):
+        return self._file_map
+
+    def _file_session(self):
+        if not self.file_enabled or self._file_map is None or self._file_pos is None:
+            return None
+        t = self._file_pos()
+        return self._file_map.bpm_at(t), self._file_map.beat_at(t) + self._file_offset
+
     # ── Reading the clock ───────────────────────────────────────
     def _internal_beat(self, now: float) -> float:
         return self._anchor_beat + (now - self._anchor_t) * self._bpm / 60.0
 
     def now(self) -> tuple[float, float, str]:
-        """Live reading: (bpm, beat, source) with source 'link' or 'interne'."""
+        """Live reading: (bpm, beat, source) with source 'fichier', 'link' or 'interne'."""
+        f = self._file_session()
+        if f is not None:
+            return f[0], f[1], "fichier"
         sess = self._link_session()
         if sess is not None:
             return sess[0], sess[1], "link"
         return self._bpm, self._internal_beat(time.perf_counter()), "interne"
 
     def beat_for_time(self, t: float) -> float:
-        """Offline reading for export: beat from the track time and the manual BPM."""
+        """Offline reading for export: the file's tempo map when followed, else the
+        track time and the manual BPM."""
+        if self.file_enabled and self._file_map is not None:
+            return self._file_map.beat_at(t) + self._file_offset
         return t * self._bpm / 60.0
 
     def close(self) -> None:

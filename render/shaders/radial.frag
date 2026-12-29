@@ -209,6 +209,8 @@ vec3 psySat(vec3 c, float s) {
 }
 
 // ── Tunnel Arcade helpers ─────────────────────────────────────────
+vec3 pal(float t);   // defined below
+
 float polyInradius(vec2 p, float n) {
     float k  = 2.0 * PI / n;
     float a  = atan(p.y, p.x);
@@ -236,8 +238,9 @@ vec3 tunnelColor(vec2 uv) {
 
     float intersect = ring * edge * 2.5;
 
-    float hue  = fract(u_time * 0.04 + u_bass * 0.25);
-    vec3 bcol  = hsv2rgb(vec3(hue, 0.75 + u_high * 0.25, 1.0));
+    // Layer palette, fixed gradient from the centre to the edges: the colour never
+    // changes with time or sound (use the hue slider / an LFO for that).
+    vec3 bcol  = pal(d);
 
     float fog    = clamp(z * 0.35, 0.0, 1.0);
     float bright = (ring * 0.7 + edge * 0.8 + intersect) * fog;
@@ -652,7 +655,6 @@ void main() {
         vec3 tb = tunnelColor(uv - vec2(chroma, 0.0));
         color = vec3(tr.r, tg.g, tb.b) + bg * 0.12;
 
-        color = mix(color, vec3(0.65, 0.2, 1.0), clamp(kick * 0.55, 0.0, 0.45));
         color += vec3(1.0) * clamp(u_kick * 0.30, 0.0, 0.28);
 
         color *= 0.92 + 0.08 * sin(v_uv.y * 900.0 * PI);

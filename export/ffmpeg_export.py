@@ -9,9 +9,11 @@ from core.fft import FFTProcessor
 from core.layer import LayerManager
 from core.beat_clock import CLOCK
 from core.sequence import SequencePlayer
+from core.montage import Montage
 from render.renderer import Renderer
 from config.defaults import (
-    RESOLUTIONS, FPS, FFT_SIZE, CQT_BINS_PER_OCTAVE,
+    export_size,
+    FPS, FFT_SIZE, CQT_BINS_PER_OCTAVE,
 )
 
 # Global analysis resolution; layers resample this to their own bar count.
@@ -32,17 +34,18 @@ class FFmpegExporter:
                  bg_image_path: str | None = None,
                  center_image_path: str | None = None,
                  progress_cb: Callable[[int, int], None] = None,
-                 sequence=None):
+                 sequence=None, aspect: float | None = None):
         self.audio = audio
         self.lm = layer_manager
         self.output_dir = Path(output_dir)
-        self.width, self.height = RESOLUTIONS[resolution]
+        self.width, self.height = export_size(resolution, aspect)
         self.fps = fps
         self.bg_image_path = bg_image_path
         self.center_image_path = center_image_path
         self.progress_cb = progress_cb
         # Preset timeline: (Sequence, {path: PresetData}) — presets change on the
-        # bar lines of the manual BPM, starting at the beginning of the track.
+        # bar lines of the manual BPM, starting at the beginning of the track —
+        # or (Montage, {path: PresetData}) — presets placed in track time.
         self.sequence = sequence
 
         self.hop_size = max(1, int(audio.sr / fps))
@@ -96,12 +99,15 @@ class FFmpegExporter:
 
         self.fft.reset()
 
-        player = seq_presets = None
-        cur_idx = None
+        player = seq_presets = montage = None
+        cur_idx = cur_clip = None
         if self.sequence is not None:
             seq, seq_presets = self.sequence
-            player = SequencePlayer(seq)
-            player.start_at_beat(0)
+            if isinstance(seq, Montage):
+                montage = seq
+            else:
+                player = SequencePlayer(seq)
+                player.start_at_beat(0)
 
         with subprocess.Popen(self._build_ffmpeg_cmd(out_path), stdin=subprocess.PIPE) as proc:
             for frame_idx in range(self.total_frames):
@@ -109,6 +115,12 @@ class FFmpegExporter:
                 bars, pulse = self.fft.process(samples)
                 beat = CLOCK.beat_for_time(frame_idx / self.fps)
 
+                if montage is not None:
+                    ci = montage.clip_at(frame_idx / self.fps)
+                    clip = montage.clips[ci] if ci is not None else None
+                    if clip is not None and clip is not cur_clip:
+                        cur_clip = clip
+                        self._apply_preset(renderer, seq_presets[clip.preset])
                 if player is not None:
                     pos = player.position(beat)
                     if pos is not None and pos.index != cur_idx:

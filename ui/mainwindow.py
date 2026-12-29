@@ -4,7 +4,6 @@ import time
 import json
 import dataclasses
 import numpy as np
-import sounddevice as sd
 from pathlib import Path
 
 from PySide6.QtWidgets import (
@@ -12,11 +11,17 @@ from PySide6.QtWidgets import (
     QPushButton, QLabel, QSlider, QFileDialog, QComboBox,
     QProgressBar, QGroupBox, QFormLayout, QSizePolicy, QSpinBox, QCheckBox,
     QColorDialog, QListWidget, QDoubleSpinBox, QListWidgetItem, QAbstractItemView, QScrollArea, QSplitter,
+    QTabWidget, QMessageBox,
 )
-from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer, QEvent, QSettings
-from PySide6.QtGui import QColor, QGuiApplication
+from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer, QEvent, QSettings, QStandardPaths
+from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
 
 from core.audio import AudioFile
+from core.player import AudioPlayer
+from core.tempo import analyze as analyze_tempo
+from core.montage import Montage, Clip
+from ui.montage import MontagePanel
+from ui.transport import TransportBar
 from core.beat_clock import CLOCK, LINK_AVAILABLE, QUANTUM, BPM_MIN, BPM_MAX
 from core.preset import PresetData, load_preset
 from core.sequence import Sequence, SequencePlayer, Block, fmt_beats
@@ -24,11 +29,12 @@ from ui.timeline import TimelineStrip
 from core.fft import FFTProcessor
 from core.live_input import LiveInput, list_sources, LIVE_SR
 from core.layer import Layer, LayerManager, MAX_VISUAL_LAYERS, BLEND_ADDITIVE, BLEND_NORMAL
+from render.images import IMAGE_FILTER, is_readable
 from ui.preview import PreviewWidget
 from ui.output_window import OutputWindow
 from config.defaults import (
     NUM_BARS, MAX_BAR_HEIGHT, SMOOTHING_DECAY, PULSE_INTENSITY,
-    SENSITIVITY, FPS, RESOLUTIONS, FFT_SIZE, PALETTES, VIZ_TYPES,
+    SENSITIVITY, FPS, RESOLUTIONS, FORMATS, export_size, FFT_SIZE, PALETTES, VIZ_TYPES,
     VIZ_TYPES_VISIBLE, DEFAULT_VIZ_TYPE,
     FREQ_BASS_SPLIT, FREQ_BASS_SPLIT_HZ, CQT_BINS_PER_OCTAVE,
     HALO_SINE_R_BASE, HALO_SINE_AMPLITUDE, HALO_SINE_N_POINTS,
@@ -90,7 +96,7 @@ class ExportWorker(QObject):
     def __init__(self, audio, layer_manager, output_dir, resolution, fps,
                  smoothing_decay, bass_split, bass_split_hz,
                  use_cqt, bins_per_octave,
-                 bg_image_path, center_image_path, sequence=None):
+                 bg_image_path, center_image_path, sequence=None, aspect=None):
         super().__init__()
         self._audio = audio
         self._lm = layer_manager
@@ -100,7 +106,7 @@ class ExportWorker(QObject):
             bass_split=bass_split, bass_split_hz=bass_split_hz,
             use_cqt=use_cqt, bins_per_octave=bins_per_octave,
             bg_image_path=bg_image_path, center_image_path=center_image_path,
-            sequence=sequence,
+            sequence=sequence, aspect=aspect,
         )
 
     def run(self):
@@ -121,58 +127,79 @@ class ExportWorker(QObject):
 _THREAD_STOP_TIMEOUT_MS = 2000
 
 
-class AudioPlaybackThread(QThread):
-    frame_ready      = Signal(object, float)
-    position_changed = Signal(int, int)
+class TempoAnalysisThread(QThread):
+    """Tempo map of a freshly loaded file, off the GUI thread (a few s per hour)."""
+    done = Signal(object, object)           # (token, TempoMap | None)
 
-    def __init__(self, audio: AudioFile, fft: FFTProcessor, fps: int,
-                 start_frame: int = 0, volume: float = 1.0):
+    def __init__(self, token, mono: np.ndarray, sr: int):
         super().__init__()
-        self._audio       = audio
-        self._fft         = fft
-        self._fps         = fps
-        self._running     = False
-        self._start_frame = start_frame
-        self._volume      = volume
+        self._token, self._mono, self._sr = token, mono, sr
+
+    def run(self):
+        try:
+            result = analyze_tempo(self._mono, self._sr)
+        except Exception:
+            result = None
+        self.done.emit(self._token, result)
+
+
+class VisualThread(QThread):
+    """Feeds the preview from the player's clock; never touches the audio stream.
+
+    Runs for as long as a file is loaded. While paused it idles, and renders a single
+    frame after a seek so the picture follows the playhead.
+    """
+    frame_ready      = Signal(object, float)
+    position_changed = Signal(float)            # seconds
+    ended            = Signal()
+
+    def __init__(self, audio: AudioFile, player: AudioPlayer, fft: FFTProcessor, fps: int):
+        super().__init__()
+        self._audio   = audio
+        self._player  = player
+        self._fft     = fft
+        self._fps     = fps
+        self._running = False
+        self._refresh = True
 
     def update_fft(self, fft: FFTProcessor):
         self._fft = fft
 
+    def set_fps(self, fps: int):
+        self._fps = max(1, fps)
+
+    def request_refresh(self):
+        self._refresh = True
+
+    def _chunk(self, start: int) -> np.ndarray:
+        mono  = self._audio.mono
+        chunk = mono[start:start + FFT_SIZE]
+        if len(chunk) < FFT_SIZE:
+            chunk = np.pad(chunk, (0, FFT_SIZE - len(chunk)))
+        return chunk.astype(np.float32, copy=False)
+
     def run(self):
         self._running = True
-        hop   = max(1, int(self._audio.sr / self._fps))
-        total = int(len(self._audio.mono) / hop)
-
-        start_sample = self._start_frame * hop
-        audio_out    = self._audio.mono[start_sample:] * self._volume
-        sd.play(audio_out, samplerate=self._audio.sr)
-
-        t0 = time.perf_counter()
-        i  = self._start_frame
-        while self._running and i < total:
-            samples = self._audio.get_frame_samples(i, hop, FFT_SIZE)
-            bars, pulse = self._fft.process(samples)
-            self.frame_ready.emit(bars, pulse)
-            self.position_changed.emit(i, total)
-
-            # The next frame is whichever one the elapsed time points at, not i+1: a slow
-            # render drops frames instead of pushing the whole preview behind the audio.
-            # int(1000/fps) also truncates (16 ms for 60 fps, not 16.667), which on its own
-            # walked the preview 3% off the audio clock over a track.
-            # Target the next boundary strictly ahead of now (+1): when rendering runs
-            # late this still yields for the rest of the frame instead of spinning with
-            # no sleep at all, which would starve the GUI thread of the GIL.
-            elapsed = time.perf_counter() - t0
-            nxt     = max(i + 1, self._start_frame + int(elapsed * self._fps) + 1)
-            delay   = (nxt - self._start_frame) / self._fps - elapsed
-            if delay > 0:
-                self.msleep(max(1, int(delay * 1000)))
-            i = nxt
-        sd.stop()
+        last_pos_emit = 0.0
+        while self._running:
+            t0 = time.perf_counter()
+            if self._player.consume_ended():
+                self.ended.emit()
+            playing = self._player.playing
+            if playing or self._refresh:
+                self._refresh = False
+                pos = self._player.position_samples()
+                bars, pulse = self._fft.process(self._chunk(int(pos)))
+                self.frame_ready.emit(bars, pulse)
+                if not playing or t0 - last_pos_emit >= 0.05:   # ~20 Hz is plenty for the UI
+                    self.position_changed.emit(pos / self._audio.sr)
+                    last_pos_emit = t0
+            period = 1.0 / self._fps if playing else 0.03
+            delay  = period - (time.perf_counter() - t0)
+            self.msleep(max(1, int(delay * 1000)))
 
     def stop(self):
         self._running = False
-        sd.stop()
 
 
 class MainWindow(QMainWindow):
@@ -183,7 +210,13 @@ class MainWindow(QMainWindow):
 
         self._audio: AudioFile | None = None
         self._fft:   FFTProcessor | None = None
-        self._playback_thread: AudioPlaybackThread | None = None
+        self._player: AudioPlayer | None = None
+        self._tempo_threads: list[TempoAnalysisThread] = []
+        self._montage = Montage()
+        self._montage_current: Clip | None = None
+        self._montage_dirty = False
+        self._montage_ticks = 0
+        self._vis_thread: VisualThread | None = None
         self._live: LiveInput | None = None
         self._live_last = None                  # last (bars, pulse), shared by both views
         self._output: OutputWindow | None = None
@@ -196,8 +229,7 @@ class MainWindow(QMainWindow):
         self._bg_image_path:     str | None = None
         self._center_image_path: str | None = None
         self._volume: float    = 1.0
-        self._seek_frame: int  = 0
-        self._seeking: bool    = False
+        self._muted: bool      = False
         self._loading: bool    = False    # guards UI→layer writes during load
 
         self._lm = LayerManager()
@@ -399,8 +431,8 @@ class MainWindow(QMainWindow):
         self._spin_bpm.setDecimals(1)
         self._spin_bpm.setSuffix(" BPM")
         self._spin_bpm.setValue(CLOCK.manual_bpm)
-        self._spin_bpm.setToolTip("Tempo manuel (utilisé quand Link est coupé ou seul,\n"
-                                  "et toujours pour l'export MP4)")
+        self._spin_bpm.setToolTip("Tempo manuel (utilisé sans fichier suivi, quand Link\n"
+                                  "est coupé ou seul ; export MP4 sans tempo de fichier)")
         self._spin_bpm.valueChanged.connect(CLOCK.set_bpm)
         btn_tap = QPushButton("Tap")
         btn_tap.setToolTip("Taper sur les temps pour régler le BPM")
@@ -422,6 +454,16 @@ class MainWindow(QMainWindow):
             self._chk_link.setToolTip("Link indisponible (paquet LinkPython-extern absent)")
         self._chk_link.toggled.connect(self._on_link_toggled)
         tl.addWidget(self._chk_link)
+        self._chk_file_tempo = QCheckBox("Suivre le tempo du fichier")
+        self._chk_file_tempo.setChecked(True)
+        self._chk_file_tempo.setEnabled(False)
+        self._chk_file_tempo.setToolTip(
+            "BPM détecté au chargement du son, par sections (suit les changements\n"
+            "de tempo d'un mix). Les temps suivent la lecture : pause, déplacement…\n"
+            "« 1 » recale le début de mesure sur le temps le plus proche.\n"
+            "Utilisé aussi pour l'export.")
+        self._chk_file_tempo.toggled.connect(self._on_file_tempo_toggled)
+        tl.addWidget(self._chk_file_tempo)
         self._lbl_tempo = QLabel("")
         tl.addWidget(self._lbl_tempo)
         pl.addWidget(tg_)
@@ -442,6 +484,20 @@ class MainWindow(QMainWindow):
         scr_row.addWidget(self._combo_screen, 1)
         scr_row.addWidget(btn_scr)
         ol.addLayout(scr_row)
+        self._combo_format = QComboBox()
+        self._combo_format.addItems(FORMATS)
+        self._combo_format.setToolTip(
+            "Format de l'image : preview, fenêtre de sortie et export MP4.\n"
+            "Auto : remplit la fenêtre ou l'écran (export en 16:9).\n"
+            "Format imposé sur un écran différent : bandes noires.")
+        saved_fmt = QSettings().value("output/format", "")
+        if saved_fmt in FORMATS:
+            self._combo_format.setCurrentText(saved_fmt)
+        self._combo_format.currentTextChanged.connect(self._on_format_changed)
+        fmt_row = QHBoxLayout()
+        fmt_row.addWidget(QLabel("Format"))
+        fmt_row.addWidget(self._combo_format, 1)
+        ol.addLayout(fmt_row)
         self._chk_out_full = QCheckBox("Plein écran")
         self._chk_out_full.setChecked(True)
         ol.addWidget(self._chk_out_full)
@@ -451,6 +507,20 @@ class MainWindow(QMainWindow):
         self._chk_out_pause_preview.toggled.connect(
             lambda on: self._preview.set_paused(on and self._output is not None))
         ol.addWidget(self._chk_out_pause_preview)
+        self._combo_preview_fps = QComboBox()
+        self._combo_preview_fps.addItems(["60 i/s", "120 i/s", "144 i/s"])
+        self._combo_preview_fps.setToolTip(
+            "Cadence visée par la preview (et par l'analyse du son en lecture).\n"
+            "La fenêtre de sortie, elle, suit toujours la fréquence de l'écran (vsync) :\n"
+            "120 i/s demande un écran 120 Hz — un projecteur 60 Hz plafonne à 60.")
+        saved = QSettings().value("perf/preview_fps", "60 i/s")
+        if saved in ("60 i/s", "120 i/s", "144 i/s"):
+            self._combo_preview_fps.setCurrentText(saved)
+        self._combo_preview_fps.currentTextChanged.connect(self._on_preview_fps_changed)
+        fps_row = QHBoxLayout()
+        fps_row.addWidget(QLabel("Preview"))
+        fps_row.addWidget(self._combo_preview_fps, 1)
+        ol.addLayout(fps_row)
         self._btn_output = QPushButton("⧉ Ouvrir la sortie")
         self._btn_output.setCheckable(True)
         self._btn_output.toggled.connect(self._toggle_output)
@@ -954,48 +1024,20 @@ class MainWindow(QMainWindow):
         ef = QFormLayout(eg)
         self._combo_res = QComboBox()
         for r in RESOLUTIONS:
-            self._combo_res.addItem(r)
-        self._combo_res.setCurrentText("1080p")
+            self._combo_res.addItem(r, r)
+        self._combo_res.setCurrentIndex(self._combo_res.findData("1080p"))
+        self._refresh_res_labels()
         ef.addRow("Résolution", self._combo_res)
         self._combo_fps = QComboBox()
         self._combo_fps.addItems(["30", "60"])
         self._combo_fps.setCurrentText("60")
         ef.addRow("FPS", self._combo_fps)
         self._chk_export_seq = QCheckBox("Suivre la timeline")
-        self._chk_export_seq.setToolTip("Enchaîner les presets de la timeline pendant l'export,\n"
-                                        "au BPM du groupe Tempo, à partir du début du morceau")
+        self._chk_export_seq.setToolTip("Appliquer les presets du montage pendant l'export\n"
+                                        "(ou, sans montage, la séquence live en mesures,\n"
+                                        "à partir du début du morceau)")
         ef.addRow("", self._chk_export_seq)
         pl.addWidget(eg)
-
-        self._btn_play = QPushButton("▶ Preview")
-        self._btn_play.setEnabled(False)
-        self._btn_play.clicked.connect(self._toggle_playback)
-        pl.addWidget(self._btn_play)
-
-        # ── Transport ──
-        self._seek_slider = QSlider(Qt.Horizontal)
-        self._seek_slider.setRange(0, 1000)
-        self._seek_slider.setValue(0)
-        self._seek_slider.setEnabled(False)
-        self._seek_slider.sliderPressed.connect(self._on_seek_pressed)
-        self._seek_slider.sliderReleased.connect(self._on_seek_released)
-        pl.addWidget(self._seek_slider)
-
-        vol_row = QHBoxLayout()
-        vol_row.addWidget(QLabel("Volume"))
-        self._vol_slider = QSlider(Qt.Horizontal)
-        self._vol_slider.setRange(0, 100)
-        self._vol_slider.setValue(100)
-        self._vol_slider.valueChanged.connect(self._on_volume_changed)
-        # Restarting playback is what actually applies a new volume, and it tears down
-        # the audio stream and the FFT. Do it once the slider is let go, never on every
-        # value emitted during a drag.
-        self._vol_slider.sliderReleased.connect(self._on_volume_released)
-        self._vol_label = QLabel("100%")
-        self._vol_label.setFixedWidth(36)
-        vol_row.addWidget(self._vol_slider)
-        vol_row.addWidget(self._vol_label)
-        pl.addLayout(vol_row)
 
         self._btn_export = QPushButton("⬇ Exporter MP4")
         self._btn_export.setEnabled(False)
@@ -1011,21 +1053,48 @@ class MainWindow(QMainWindow):
         pl.addWidget(self._status)
 
         self._preview = PreviewWidget()
+        self._preview.set_aspect(self._aspect())
         self._preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._preview.layer_moved.connect(self._on_layer_moved)
         right = QWidget()
         rl = QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(4)
-        rl.addWidget(self._preview, 1)
-        rl.addLayout(self._build_timeline_bar())
+        # Preview on top; transport + timelines below, in a splitter so the montage
+        # can be given more height.
+        vsplit = QSplitter(Qt.Vertical)
+        vsplit.addWidget(self._preview)
+        bottom = QWidget()
+        bl = QVBoxLayout(bottom)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(4)
+        bl.addWidget(self._build_transport())
+        self._tabs = QTabWidget()
+        self._tabs.setDocumentMode(True)
+        self._tabs.addTab(self._build_montage(), "Montage (fichier)")
+        live_tab = QWidget()
+        ll = QVBoxLayout(live_tab)
+        ll.setContentsMargins(0, 4, 0, 0)
+        ll.addLayout(self._build_timeline_bar())
         self._timeline = TimelineStrip(self._seq)
         self._timeline.changed.connect(self._on_seq_edited)
         self._timeline.jump_requested.connect(self._on_seq_jump)
-        rl.addWidget(self._timeline)
+        ll.addWidget(self._timeline)
+        ll.addStretch(1)
+        self._tabs.addTab(live_tab, "Séquence live (mesures)")
+        bl.addWidget(self._tabs, 1)
+        vsplit.addWidget(bottom)
+        vsplit.setStretchFactor(0, 3)
+        vsplit.setStretchFactor(1, 1)
+        vsplit.setSizes([560, 280])
+        rl.addWidget(vsplit, 1)
         self._splitter.addWidget(right)
         self._splitter.setStretchFactor(0, 0)
         self._splitter.setStretchFactor(1, 1)
+        self._preview.set_target_fps(self._preview_fps())
+        self._preview_stats_timer = QTimer(self)
+        self._preview_stats_timer.timeout.connect(self._update_preview_stats)
+        self._preview_stats_timer.start(500)
         self._compact_panel(panel)
         self._fit_panel_width()
         # Default: wide enough that every label sits beside its slider (the
@@ -1697,20 +1766,38 @@ class MainWindow(QMainWindow):
             self, "Ouvrir audio", "", "Audio (*.wav *.flac *.mp3 *.ogg *.aiff)")
         if not path:
             return
-        self._audio = AudioFile(path)
-        self._fft   = self._make_fft()
+        try:
+            audio = AudioFile(path)
+        except Exception as e:
+            self._status.setText(f"Impossible de lire le fichier : {e}")
+            return
+        self._unload_audio()
+        self._audio  = audio
+        self._fft    = self._make_fft()
+        self._player = AudioPlayer(audio.samples, audio.sr)
+        self._player.volume = self._volume
+        self._player.muted  = self._muted
+        self._vis_thread = VisualThread(audio, self._player, self._fft, self._preview_fps())
+        self._vis_thread.frame_ready.connect(self._on_frame_ready)
+        self._vis_thread.position_changed.connect(self._transport.set_position)
+        self._vis_thread.ended.connect(self._on_playback_done)
+        self._vis_thread.start()
+        self._start_tempo_analysis(audio)
+        self._montage_load_for(path, audio)
         self._file_label.setText(Path(path).name)
-        self._btn_play.setEnabled(True)
+        self._transport.set_audio(audio.mono, audio.duration, Path(path).name)
+        self._transport.set_enabled_audio(self._live is None)
+        self._transport.set_playing(False)
         self._btn_export.setEnabled(True)
-        self._seek_frame = 0
-        self._seek_slider.setValue(0)
-        self._seek_slider.setEnabled(True)
         self._status.setText(f"Durée : {self._audio.duration:.1f}s · {self._audio.sr} Hz")
 
     def _open_bg_image(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Image de fond", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tiff)")
+            self, "Image de fond", "", IMAGE_FILTER)
         if not path:
+            return
+        if not is_readable(path):
+            self._status.setText(f"Image illisible : {Path(path).name}")
             return
         self._bg_image_path = path
         self._lm.bg.image_path = path
@@ -1734,8 +1821,11 @@ class MainWindow(QMainWindow):
 
     def _open_center_image(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Image centre", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tiff)")
+            self, "Image centre", "", IMAGE_FILTER)
         if not path:
+            return
+        if not is_readable(path):
+            self._status.setText(f"Image illisible : {Path(path).name}")
             return
         self._center_image_path = path
         self._center_label.setText(Path(path).name)
@@ -1789,89 +1879,167 @@ class MainWindow(QMainWindow):
             self._live_fft = self._make_live_fft()
         if self._audio:
             new_fft = self._make_fft()
-            if self._playback_thread and self._playback_thread.isRunning():
-                self._playback_thread.update_fft(new_fft)
+            if self._vis_thread is not None:
+                self._vis_thread.update_fft(new_fft)
             self._fft = new_fft
 
     def _on_tunnel_kick_mode_changed(self):
         self._update_tunnel_kick_visibility()
         self._on_params_changed()
 
-    def _on_volume_changed(self, val: int):
-        self._volume = val / 100.0
-        self._vol_label.setText(f"{val}%")
-        # No restart here: a drag emits dozens of these per second, and each restart
-        # stops and recreates the playback thread and the shared audio stream.
-        if not self._vol_slider.isSliderDown():
-            self._on_volume_released()
+    # ── Transport ────────────────────────────────────────────────
+    def _build_transport(self) -> TransportBar:
+        t = TransportBar()
+        t.open_requested.connect(self._open_file)
+        t.play_pause.connect(self._toggle_playback)
+        t.stop.connect(self._transport_stop)
+        t.skip.connect(self._skip)
+        t.seek.connect(self._seek_to)
+        t.volume_changed.connect(self._on_volume_changed)
+        t.mute_toggled.connect(self._on_mute_toggled)
+        self._transport = t
+        # Window-wide shortcuts. Text fields keep Space/letters for typing (Qt lets
+        # them override shortcuts); transport buttons take no focus, so Space never
+        # "clicks" whatever button was pressed last.
+        for keys, slot in (
+            (Qt.Key_Space, self._toggle_playback),
+            (QKeySequence("Ctrl+Left"), lambda: self._skip(-10.0)),
+            (QKeySequence("Ctrl+Right"), lambda: self._skip(10.0)),
+            (Qt.Key_Home, lambda: self._seek_to(0.0)),
+            (Qt.Key_M, t.toggle_mute),
+            (QKeySequence.Open, self._open_file),
+        ):
+            QShortcut(QKeySequence(keys), self, activated=slot)
+        return t
 
-    def _on_volume_released(self):
-        if self._playback_thread and self._playback_thread.isRunning():
-            self._restart_playback_from(self._seek_frame)
+    def _start_tempo_analysis(self, audio: AudioFile):
+        CLOCK.clear_file()
+        self._chk_file_tempo.setEnabled(False)
+        self._chk_file_tempo.setText("Suivre le tempo du fichier (analyse…)")
+        self._transport.wave.set_sections([])
+        th = TempoAnalysisThread(audio, audio.mono, audio.sr)
+        th.done.connect(self._on_tempo_analyzed)
+        th.finished.connect(lambda: self._tempo_threads.remove(th))
+        self._tempo_threads.append(th)
+        th.start()
 
-    def _on_seek_pressed(self):
-        self._seeking = True
-
-    def _on_seek_released(self):
-        if not self._audio:
-            self._seeking = False
+    def _on_tempo_analyzed(self, token, tempo_map):
+        if token is not self._audio:            # a newer file was loaded meanwhile
             return
-        hop   = max(1, int(self._audio.sr / int(self._combo_fps.currentText())))
-        total = int(len(self._audio.mono) / hop)
-        self._seek_frame = int(self._seek_slider.value() / 1000 * total)
-        self._seeking = False
-        if self._playback_thread and self._playback_thread.isRunning():
-            self._restart_playback_from(self._seek_frame)
+        if tempo_map is None:
+            self._chk_file_tempo.setText("Suivre le tempo du fichier (pas de tempo trouvé)")
+            return
+        player = self._player
+        CLOCK.set_file(tempo_map, lambda: player.position())
+        CLOCK.file_enabled = self._chk_file_tempo.isChecked() and self._live is None
+        self._chk_file_tempo.setEnabled(self._live is None)
+        self._chk_file_tempo.setText(f"Suivre le tempo du fichier · {tempo_map.summary()}")
+        self._transport.wave.set_sections([(s.start, s.bpm) for s in tempo_map.sections])
+        self._mview.set_tempo_map(tempo_map)
 
-    def _on_position_changed(self, frame: int, total: int):
-        if not self._seeking:
-            self._seek_slider.setValue(int(frame / max(total, 1) * 1000))
-        self._seek_frame = frame
+    def _on_file_tempo_toggled(self, on: bool):
+        CLOCK.file_enabled = on and self._live is None
 
-    def _restart_playback_from(self, frame: int):
-        if self._playback_thread:
-            self._playback_thread.stop()
-            # Bounded wait: the GUI thread must never be able to hang here, whatever
-            # state the audio stream is in.
-            self._playback_thread.wait(_THREAD_STOP_TIMEOUT_MS)
-        fps = int(self._combo_fps.currentText())
-        self._fft = self._make_fft()
-        self._playback_thread = AudioPlaybackThread(
-            self._audio, self._fft, fps, start_frame=frame, volume=self._volume)
-        self._playback_thread.frame_ready.connect(self._on_frame_ready)
-        self._playback_thread.position_changed.connect(self._on_position_changed)
-        self._playback_thread.finished.connect(self._on_playback_done)
-        self._playback_thread.start()
+    def _aspect(self) -> float | None:
+        return FORMATS[self._combo_format.currentText()]
+
+    def _refresh_res_labels(self):
+        for i in range(self._combo_res.count()):
+            r = self._combo_res.itemData(i)
+            w, h = export_size(r, self._aspect())
+            self._combo_res.setItemText(i, f"{r} · {w}×{h}")
+
+    def _on_format_changed(self, txt: str):
+        QSettings().setValue("output/format", txt)
+        self._refresh_res_labels()
+        self._each_view(lambda v: v.set_aspect(self._aspect()))
+
+    def _preview_fps(self) -> int:
+        return int(self._combo_preview_fps.currentText().split()[0])
+
+    def _on_preview_fps_changed(self, _txt: str):
+        fps = self._preview_fps()
+        QSettings().setValue("perf/preview_fps", self._combo_preview_fps.currentText())
+        self._preview.set_target_fps(fps)
+        if self._vis_thread is not None:
+            self._vis_thread.set_fps(fps)
+
+    def _update_preview_stats(self):
+        if self._output is not None or self._preview._paused:
+            return
+        fps = self._preview.fps
+        txt = (f"Preview : {fps:.0f} i/s · rendu {self._preview.render_ms:.1f} ms"
+               if fps else "Échap : fermer · F / double-clic : plein écran")
+        if self._player is not None and self._player.xruns:
+            txt += f" · audio : {self._player.xruns} coupure{'s' if self._player.xruns > 1 else ''}"
+        if txt != self._out_status.text():
+            self._out_status.setText(txt)
+
+    def _unload_audio(self):
+        CLOCK.clear_file()
+        if self._vis_thread is not None:
+            self._vis_thread.stop()
+            self._vis_thread.wait(_THREAD_STOP_TIMEOUT_MS)
+            self._vis_thread = None
+        if self._player is not None:
+            self._player.close()
+            self._player = None
+
+    def _on_volume_changed(self, vol: float):
+        self._volume = vol
+        if self._player is not None:
+            self._player.volume = vol       # read by the audio callback: instant, no restart
+
+    def _on_mute_toggled(self, on: bool):
+        self._muted = on
+        if self._player is not None:
+            self._player.muted = on
+
+    def _seek_to(self, sec: float):
+        if self._player is None or self._live is not None:
+            return
+        self._player.seek(sec)
+        self._transport.set_position(self._player.position())
+        self._mview.set_playhead(self._player.position())
+        self._montage_dirty = True
+        if self._vis_thread is not None:
+            self._vis_thread.request_refresh()
+
+    def _skip(self, delta: float):
+        if self._player is not None:
+            self._seek_to(self._player.position() + delta)
 
     def _toggle_playback(self):
-        if self._playback_thread and self._playback_thread.isRunning():
+        if self._player is None or self._live is not None:
+            return
+        if self._player.playing:
             self._stop_playback()
         else:
             self._start_playback()
 
     def _start_playback(self):
-        if not self._audio:
+        if self._player is None:
             return
-        self._fft = self._make_fft()
-        fps = int(self._combo_fps.currentText())
-        self._playback_thread = AudioPlaybackThread(
-            self._audio, self._fft, fps, start_frame=self._seek_frame, volume=self._volume)
-        self._playback_thread.frame_ready.connect(self._on_frame_ready)
-        self._playback_thread.position_changed.connect(self._on_position_changed)
-        self._playback_thread.finished.connect(self._on_playback_done)
-        self._playback_thread.start()
-        self._btn_play.setText("⏹ Stop")
+        try:
+            self._player.play()
+        except Exception as e:      # PortAudio raises plain Exceptions on open
+            self._status.setText(f"Lecture impossible : sortie audio indisponible ({e})")
+            return
+        self._transport.set_playing(True)
 
     def _stop_playback(self):
-        if self._playback_thread:
-            self._playback_thread.stop()
-            self._playback_thread.wait(_THREAD_STOP_TIMEOUT_MS)
-        self._btn_play.setText("▶ Preview")
+        """Pause: keeps the position (export, live and close use it too)."""
+        if self._player is not None:
+            self._player.pause()
+        self._transport.set_playing(False)
+
+    def _transport_stop(self):
+        self._stop_playback()
+        self._seek_to(0.0)
 
     def _on_playback_done(self):
-        self._btn_play.setText("▶ Preview")
-        self._seek_frame = 0
-        self._seek_slider.setValue(0)
+        self._transport.set_playing(False)
+        self._seek_to(0.0)
 
     def _start_export(self):
         if not self._audio:
@@ -1890,7 +2058,7 @@ class MainWindow(QMainWindow):
             audio=self._audio,
             layer_manager=copy.deepcopy(self._lm),
             output_dir=out_dir,
-            resolution=self._combo_res.currentText(),
+            resolution=self._combo_res.currentData(),
             fps=int(self._combo_fps.currentText()),
             smoothing_decay=self._sl(self._row_smooth).value() / 100,
             bass_split=self._sl(self._row_bass_split).value() / 100,
@@ -1900,6 +2068,7 @@ class MainWindow(QMainWindow):
             bg_image_path=self._bg_image_path,
             center_image_path=self._center_image_path,
             sequence=self._export_sequence(),
+            aspect=self._aspect(),
         )
         self._export_thread = QThread()
         worker.moveToThread(self._export_thread)
@@ -1987,7 +2156,11 @@ class MainWindow(QMainWindow):
         self._live_fft = self._make_live_fft()
         self._wire_live_feed()
         self._btn_live.setText("■ Live")
-        self._btn_play.setEnabled(False)
+        self._stop_playback()
+        self._transport.set_enabled_audio(False)
+        CLOCK.file_enabled = False
+        self._tabs.setCurrentIndex(1)
+        self._chk_file_tempo.setEnabled(False)
         self._live_meter.setVisible(True)
         self._live_timer.start(100)
         self._update_live_status()
@@ -2000,7 +2173,9 @@ class MainWindow(QMainWindow):
         self._wire_live_feed()
         self._live_fft = None
         self._btn_live.setText("● Live")
-        self._btn_play.setEnabled(self._audio is not None)
+        self._transport.set_enabled_audio(self._audio is not None)
+        CLOCK.file_enabled = self._chk_file_tempo.isChecked()
+        self._chk_file_tempo.setEnabled(CLOCK.file_map is not None)
         self._live_meter.setVisible(False)
         self._status.setText("")
 
@@ -2058,7 +2233,8 @@ class MainWindow(QMainWindow):
         name = self._combo_screen.currentData()
         screen = next((s for s in QGuiApplication.screens() if s.name() == name),
                       QGuiApplication.primaryScreen())
-        out = OutputWindow(self._lm, self._bg_image_path, self._center_image_path)
+        out = OutputWindow(self._lm, self._bg_image_path, self._center_image_path,
+                           self._aspect())
         out.closed.connect(self._on_output_closed)
         out.setScreen(screen)
         g = screen.geometry()
@@ -2066,8 +2242,9 @@ class MainWindow(QMainWindow):
             out.setGeometry(g)
             out.showFullScreen()
         else:
-            out.resize(1280, 720)
-            out.setPosition(g.x() + (g.width() - 1280) // 2, g.y() + (g.height() - 720) // 2)
+            w, h = export_size("720p", self._aspect())
+            out.resize(w, h)
+            out.setPosition(g.x() + (g.width() - w) // 2, g.y() + (g.height() - h) // 2)
             out.show()
         self._output = out
         self._wire_live_feed()
@@ -2089,9 +2266,172 @@ class MainWindow(QMainWindow):
     def _update_output_status(self):
         if self._output is None:
             return
-        w, h = self._output._pixel_size()
+        w, h = self._output._canvas_rect()[2:]
         self._out_status.setText(f"{w}×{h} · {self._output.fps:.0f} i/s · "
                                  f"rendu {self._output.render_ms:.1f} ms")
+
+    # ── Montage (presets placed on the file's waveform) ─────────
+    def _build_montage(self) -> MontagePanel:
+        panel = MontagePanel(self._montage)
+        self._mpanel, self._mview = panel, panel.view
+        v = panel.view
+        v.preset_ok = lambda p: self._seq_preset(p) is not None
+        v.seek_requested.connect(self._seek_to)
+        v.edited.connect(self._on_montage_edited)
+        v.clip_activated.connect(lambda c: self._preview_preset(c.preset))
+        panel.library.preview_requested.connect(self._preview_preset)
+        panel.btn_add.clicked.connect(self._montage_add_presets)
+        panel.btn_clear.clicked.connect(self._montage_clear)
+        panel.btn_open.clicked.connect(self._montage_open)
+        panel.btn_save.clicked.connect(self._montage_save_as)
+        self._montage_timer = QTimer(self)
+        self._montage_timer.setTimerType(Qt.PreciseTimer)
+        self._montage_timer.timeout.connect(self._montage_tick)
+        self._montage_timer.start(10)
+        self._montage_save_timer = QTimer(self)
+        self._montage_save_timer.setSingleShot(True)
+        self._montage_save_timer.timeout.connect(self._montage_autosave)
+        return panel
+
+    def _preload_images(self, preset_paths):
+        """Decode + upload the presets' images now, not on the downbeat (a 4K PNG
+        costs ~80 ms here, far more on a laptop: a visible freeze at each change)."""
+        items = []
+        for p in dict.fromkeys(preset_paths):
+            pd = self._seq_cache.get(p)
+            if pd is None:
+                continue
+            if pd.bg_path:
+                items.append((pd.bg_path, "RGB"))
+            if pd.center_path:
+                items.append((pd.center_path, "RGBA"))
+        if items:
+            self._each_view(lambda v: v.preload_images(items))
+
+    def _preview_preset(self, path: str):
+        pd = self._seq_preset(path)
+        if pd is not None:
+            self._apply_preset_data(pd)
+            self._montage_current = None
+
+    def _montage_add_presets(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Ajouter des presets", "", "Preset JSON (*.json)")
+        self._mpanel.library.add_paths([p for p in paths if self._seq_preset(p) is not None])
+
+    def _montage_tick(self):
+        """Apply the preset of the clip under the playhead (while playing, or once
+        after a seek / an edit), and move the montage playhead."""
+        if self._player is None or self._live is not None:
+            return
+        playing = self._player.playing
+        self._montage_ticks += 1
+        if playing and self._montage_ticks % 3 == 0:
+            self._mview.set_playhead(self._player.position(), self._mpanel.chk_follow.isChecked())
+        if not (playing or self._montage_dirty):
+            return
+        self._montage_dirty = False
+        ci = self._montage.clip_at(self._player.position())
+        clip = self._montage.clips[ci] if ci is not None else None
+        if clip is not None and clip is not self._montage_current:
+            pd = self._seq_preset(clip.preset)
+            if pd is not None:
+                self._apply_preset_data(pd)
+        if clip is not None:
+            self._montage_current = clip
+        self._update_montage_label()
+
+    def _update_montage_label(self):
+        n = len(self._montage.clips)
+        cur = self._montage_current.name if self._montage_current else "—"
+        txt = f"{n} bloc{'s' if n > 1 else ''} · en cours : {cur}" if n else \
+              "Glisse un preset de la liste sur la forme d'onde"
+        if txt != self._mpanel.lbl.text():
+            self._mpanel.lbl.setText(txt)
+
+    def _on_montage_edited(self):
+        self._montage_current = None if self._montage_current not in self._montage.clips \
+            else self._montage_current
+        self._montage_dirty = True
+        self._update_montage_label()
+        self._montage_save_timer.start(800)
+        self._preload_images([c.preset for c in self._montage.clips])
+
+    @staticmethod
+    def _montage_autosave_path(audio_path: str) -> Path:
+        base = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
+        import zlib
+        key = zlib.crc32(str(Path(audio_path).resolve()).encode())
+        return base / "montages" / f"{Path(audio_path).stem}_{key:08x}.json"
+
+    def _montage_autosave(self):
+        if self._audio is None:
+            return
+        try:
+            self._montage.save(str(self._montage_autosave_path(str(self._audio.path))),
+                               str(self._audio.path))
+        except OSError as e:
+            self._status.setText(f"Sauvegarde auto du montage impossible : {e}")
+
+    def _montage_set(self, clips):
+        self._montage.clips[:] = clips
+        self._montage.sort()
+        self._montage_current = None
+        self._mview.selected = None
+        self._montage_dirty = True
+        self._mview.update()
+        self._update_montage_label()
+
+    def _montage_load_for(self, path: str, audio: AudioFile):
+        if self._montage_save_timer.isActive():          # flush the previous file's edits
+            self._montage_save_timer.stop()
+            self._montage_autosave()
+        self._mview.set_audio(audio.mono, audio.sr, audio.duration)
+        clips = []
+        auto = self._montage_autosave_path(path)
+        if auto.exists():
+            try:
+                clips = Montage.load(str(auto)).clips
+            except Exception:
+                clips = []
+        self._montage_set(clips)
+        for c in clips:
+            self._seq_preset(c.preset)
+        self._preload_images([c.preset for c in clips])
+        self._tabs.setCurrentIndex(0)
+
+    def _montage_clear(self):
+        if not self._montage.clips:
+            return
+        if QMessageBox.question(self, "Vider le montage",
+                                "Retirer tous les blocs du montage ?") != QMessageBox.Yes:
+            return
+        self._montage_set([])
+        self._on_montage_edited()
+
+    def _montage_open(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Ouvrir un montage", "",
+                                              "Montage (*.montage.json *.json)")
+        if not path:
+            return
+        try:
+            m = Montage.load(path)
+        except Exception as e:
+            self._status.setText(f"Montage illisible : {e}")
+            return
+        self._montage_set([c for c in m.clips if self._seq_preset(c.preset)])
+        self._on_montage_edited()
+
+    def _montage_save_as(self):
+        start = ""
+        if self._audio is not None:
+            start = str(self._audio.path.with_suffix(".montage.json"))
+        path, _ = QFileDialog.getSaveFileName(self, "Sauver le montage", start,
+                                              "Montage (*.montage.json)")
+        if path:
+            if not path.endswith(".json"):
+                path += ".montage.json"
+            self._montage.save(path, str(self._audio.path) if self._audio else None)
 
     # ── Preset timeline ──────────────────────────────────────────
     def _build_timeline_bar(self) -> QHBoxLayout:
@@ -2129,7 +2469,14 @@ class MainWindow(QMainWindow):
 
     def _export_sequence(self):
         """(Sequence, {preset path: PresetData}) for the export, or None."""
-        if not self._chk_export_seq.isChecked() or not self._seq.blocks:
+        if not self._chk_export_seq.isChecked():
+            return None
+        if self._audio is not None and self._montage.clips:
+            clips = [Clip(c.preset, c.start, c.end) for c in self._montage.clips
+                     if self._seq_preset(c.preset)]
+            if clips:
+                return Montage(clips), {c.preset: self._seq_cache[c.preset] for c in clips}
+        if not self._seq.blocks:
             return None
         blocks = [b for b in self._seq.blocks if self._seq_preset(b.preset)]
         if not blocks:
@@ -2194,6 +2541,7 @@ class MainWindow(QMainWindow):
                 return
             for b in self._seq.blocks:             # preload: no disk I/O on the "1"
                 self._seq_preset(b.preset)
+            self._preload_images([b.preset for b in self._seq.blocks])
             start = self._timeline.selected or 0
             self._seq_player.start(CLOCK.now()[1], start)
             self._seq_current = None
@@ -2290,7 +2638,10 @@ class MainWindow(QMainWindow):
         bpm, beat, src = CLOCK.now()
         n = int(beat % QUANTUM)
         dots = "".join("●" if i == n else "○" for i in range(int(QUANTUM)))
-        if src == "link":
+        if src == "fichier":
+            txt = f"Fichier · {bpm:.1f} BPM  {dots}"
+            self._spin_bpm.setEnabled(False)
+        elif src == "link":
             peers = CLOCK.link_peers
             txt = f"Link · {peers} pair{'s' if peers > 1 else ''} · {bpm:.1f} BPM  {dots}"
             # Mirror the session tempo in the spin box (read-only while Link leads)
@@ -2311,6 +2662,12 @@ class MainWindow(QMainWindow):
         CLOCK.close()
         if self._output is not None:
             self._output.close()
+        self._montage_timer.stop()
+        if self._montage_save_timer.isActive():
+            self._montage_save_timer.stop()
+            self._montage_autosave()
         self._stop_live()
-        self._stop_playback()
+        self._unload_audio()
+        for th in list(self._tempo_threads):
+            th.wait(10000)
         super().closeEvent(event)

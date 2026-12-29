@@ -9,6 +9,8 @@ The widget only edits the Sequence and draws the playhead; the transport logic
 """
 from __future__ import annotations
 
+import time as _time
+
 from PySide6.QtCore import Qt, Signal, QRectF, QPointF
 from PySide6.QtGui import QPainter, QColor, QPen, QFont, QFontMetrics
 from PySide6.QtWidgets import QWidget, QMenu, QSizePolicy, QInputDialog
@@ -31,6 +33,7 @@ class TimelineStrip(QWidget):
         self.selected: int | None = None
         self._pos: Position | None = None
         self._pending: int | None = None
+        self._last_paint = 0.0
         self._press_x: float | None = None
         self._drag_from: int | None = None
         self._drop_at: int | None = None
@@ -67,8 +70,18 @@ class TimelineStrip(QWidget):
 
     # ── State from the main window ──────────────────────────────
     def set_position(self, pos: Position | None, pending: int | None) -> None:
-        if (pos, pending) != (self._pos, self._pending):
-            self._pos, self._pending = pos, pending
+        # Called every 5 ms by the sequence timer, and `frac` changes on every call:
+        # repainting each time cost ~150 repaints/s, and every widget repaint makes Qt
+        # recompose the whole window, GL preview included (big FPS drops on laptops).
+        # Repaint when the block / beat / pending jump changes, else ≤ 30 times/s.
+        key = lambda q: None if q is None else (q.index, q.beat, q.ended)
+        if pos is None and self._pos is None and pending == self._pending:
+            return
+        now = _time.perf_counter()
+        changed = key(pos) != key(self._pos) or pending != self._pending
+        self._pos, self._pending = pos, pending
+        if changed or now - self._last_paint >= 1 / 30:
+            self._last_paint = now
             self.update()
 
     # ── Painting ────────────────────────────────────────────────

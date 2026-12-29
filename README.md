@@ -85,10 +85,12 @@ python main.py
 
 - Multi-layer compositing (locked background + up to 6 independent visual layers, per-layer FBO, blend modes, palettes)
 - 5 built-in palettes + 2 custom palette modes (amplitude / frequency mapping)
+- Images: PNG, JPG, WebP, BMP, TIFF, SVG (rasterised at load, transparent areas render black, i.e. see-through on additive layers)
+- Canvas format: Auto (fills the screen), 16:9 or 4:3 — applies to preview, output window and export
 - Background image with bass-reactive zoom pulse
 - Center image overlay with glow ring and pulse
 - White flash on kick / bass hits, 4 kick-detection modes
-- Export to MP4 via FFmpeg — 720p / 1080p / 4K, 30 or 60 fps, H.264 + AAC 320k
+- Export to MP4 via FFmpeg — 720p / 1080p / 4K (16:9 or 4:3), 30 or 60 fps, H.264 + AAC 320k
 
 ## Stack
 
