@@ -9,6 +9,8 @@ state (audio history, PIL mode instances, FBO) lives renderer-side, keyed by
 Layer.id — see render/renderer.py:LayerState.
 """
 import math
+import random
+import zlib
 from dataclasses import dataclass, field
 from itertools import count
 
@@ -58,50 +60,75 @@ def migrate_layer_dict(d: dict) -> dict:
         d["band_fade"] = 0.0
     d.setdefault("band_lo_hz", BAND_LO_HZ_LEGACY)
     d.setdefault("band_hi_hz", BAND_HI_HZ_LEGACY)
+    # One set of LFO settings used to be shared by the whole layer: hand every active
+    # LFO its own copy, with the amplitude turned into min / max.
+    if "lfo" not in d and d.get("auto"):
+        wrap = bool(d.get("auto_wrap", False))
+        amount = float(d.get("auto_amount", AUTO_AMOUNT))
+        lfo = d["lfo"] = {}
+        for name, (lo, hi, phase) in d["auto"].items():
+            name = "hue" if name == "psy_hue" else name       # renamed field
+            mid, half = (hi + lo) * 0.5, (hi - lo) * 0.5 * amount
+            lfo[name] = {
+                "on": True, "phase": phase,
+                "min": lo if wrap else mid - half, "max": hi if wrap else mid + half,
+                "shape": "saw" if wrap else "sine",
+                "speed": float(d.get("auto_speed", AUTO_SPEED)),
+                "pause": float(d.get("auto_pause", 0.0)),
+                "sync": bool(d.get("auto_sync", False)),
+                "beats": float(d.get("auto_beats", 4.0)),
+            }
     return d
 
 
+def new_lfo(lo: float, hi: float) -> dict:
+    """LFO settings of one field. `min`/`max` are in field units; min > max = inverted.
+    By default the sweep covers the middle half of the slider's range."""
+    q = (hi - lo) * (1.0 - AUTO_AMOUNT) * 0.5
+    return {"on": True, "min": lo + q, "max": hi - q, "phase": random.random() * 2.0 * math.pi,
+            "shape": "sine", "speed": AUTO_SPEED, "pause": 0.0, "sync": False, "beats": 4.0}
+
+
 def apply_auto_lfo(layer, t: float, beat: float | None = None) -> None:
-    """Evaluate the layer's auto-LFO sweeps at time t and write them onto its fields.
+    """Evaluate the layer's LFOs (one per field) at time t and write them onto its fields.
 
     Called once per frame by the renderer, so the sweep drives BOTH the live preview
-    and the frame-by-frame export identically (the UI is not involved). Each swept
-    field oscillates around the MIDPOINT of its range, so amount = 1 covers the full
-    min↔max independent of the field's own range. `pause` soft-clips the sine toward a
-    square, dwelling at the extremes (0 = clean continuous sweep).
-    `auto_wrap` = "tours": instead of a back-and-forth sine, each field ramps lo→hi
-    over the full range then loops back to lo (seamless for cyclic fields such as
-    rotation / hue; amount and pause are ignored in this mode).
-    `auto_sync` = tempo-synced: one LFO cycle lasts `auto_beats` beats of the beat
-    clock (Link or internal BPM) instead of a speed in Hz, and every field starts its
-    cycle on the bar (no random phase) so sweeps land on the musical grid.
+    and the frame-by-frame export identically (the UI is not involved).
+    `shape`: sine / tri (back and forth), saw ("tours": min→max then loops, seamless
+    for cyclic fields such as rotation / hue), square, random (one value per cycle,
+    the same at every playback). `pause` makes sine / tri dwell at the extremes.
+    `sync` = one cycle lasts `beats` beats of the beat clock (file, Link or internal
+    BPM) and starts on the bar (no random phase); else `speed` sets the pace.
     """
-    if not layer.auto:
-        return
-    speed, amount, pause = layer.auto_speed, layer.auto_amount, layer.auto_pause
-    synced = layer.auto_sync and beat is not None
-    for field_name, spec in layer.auto.items():
-        lo, hi, phase = spec
-        if synced:
-            # angle such that t*speed*2 + phase == 2π * beat / period
-            ang = 2.0 * math.pi * beat / max(layer.auto_beats, 1e-3)
-        else:
-            ang = t * speed * 2.0 + phase
-        if layer.auto_wrap:
-            u = (ang / (2.0 * math.pi)) % 1.0
-            v = lo + u * (hi - lo)
-            cur = getattr(layer, field_name, None)
-            setattr(layer, field_name, int(v) if isinstance(cur, int) else v)
+    for name, s in layer.lfo.items():
+        if not s["on"] or not hasattr(layer, name):
             continue
-        s = math.sin(ang)
-        if pause > 0.001:
-            g = pause * 6.0
-            s = math.tanh(s * g) / math.tanh(g)
-        mid = (hi + lo) * 0.5
-        v = mid + s * (hi - lo) * 0.5 * amount
-        v = max(lo, min(hi, v))
-        cur = getattr(layer, field_name, None)
-        setattr(layer, field_name, int(round(v)) if isinstance(cur, int) else v)
+        lo, hi = s["min"], s["max"]
+        if s["sync"] and beat is not None:
+            ang = 2.0 * math.pi * beat / max(s["beats"], 1e-3)
+        else:
+            ang = t * s["speed"] * 2.0 + s["phase"]
+        cyc = ang / (2.0 * math.pi)
+        shape = s["shape"]
+        is_int = isinstance(getattr(layer, name), int)
+        if shape == "saw":
+            v = lo + (cyc % 1.0) * (hi - lo)
+            setattr(layer, name, int(v) if is_int else v)
+            continue
+        if shape == "random":
+            u = zlib.crc32(f"{name}:{math.floor(cyc)}".encode()) / 0xFFFFFFFF
+            v = lo + u * (hi - lo)
+        else:
+            w = math.sin(ang)
+            if shape == "square":
+                w = 1.0 if cyc % 1.0 < 0.5 else -1.0
+            elif shape == "tri":
+                w = math.asin(max(-1.0, min(1.0, w))) * 2.0 / math.pi
+            if s["pause"] > 0.001 and shape != "square":
+                g = s["pause"] * 6.0
+                w = math.tanh(w * g) / math.tanh(g)
+            v = (hi + lo) * 0.5 + w * (hi - lo) * 0.5
+        setattr(layer, name, int(round(v)) if is_int else v)
 
 
 @dataclass
@@ -140,15 +167,9 @@ class Layer:
     band_lo_hz: int = BAND_LO_HZ            # low | mid limit
     band_hi_hz: int = BAND_HI_HZ            # mid | high limit
     band_fade: float = BAND_FADE            # fade between bands, octaves (old presets: 0)
-    # Auto-LFO: {field_name: [lo, hi, phase]} in field units, evaluated per frame
-    # by apply_auto_lfo() in the renderer — so it drives both preview AND export.
-    auto: dict = field(default_factory=dict)
-    auto_speed: float = AUTO_SPEED
-    auto_amount: float = AUTO_AMOUNT
-    auto_pause: float = 0.0
-    auto_wrap: bool = False            # LFO "tours": ramp lo→hi then loop
-    auto_sync: bool = False            # LFO calé sur le tempo (beat clock) au lieu de auto_speed
-    auto_beats: float = 4.0            # durée d'un cycle LFO en temps (4 = 1 mesure)
+    # LFOs: {field_name: settings} (see new_lfo), evaluated per frame by
+    # apply_auto_lfo() in the renderer — so they drive both preview AND export.
+    lfo: dict = field(default_factory=dict)
     pal_mode: int = 0                  # 0 = amplitude, 1 = fréquence
     mirror: bool = False
     flash: bool = False

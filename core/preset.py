@@ -6,6 +6,7 @@ of a sequence so a change on the downbeat costs no disk I/O).
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 from dataclasses import dataclass, field
@@ -27,9 +28,9 @@ class PresetData:
         return Path(self.path).stem
 
     def make_layers(self) -> list[Layer]:
-        """New Layer objects every call: the LFO writes into layer fields, so two
-        uses of the same preset must never share instances."""
-        return [Layer(**d) for d in self.layer_dicts]
+        """New Layer objects every call: the LFO writes into layer fields, so and
+        the UI edits the nested LFO dicts, so two uses must never share anything."""
+        return [Layer(**copy.deepcopy(d)) for d in self.layer_dicts]
 
 
 def _resolve(p, preset_path: str) -> str | None:

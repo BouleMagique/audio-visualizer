@@ -28,8 +28,9 @@ from core.sequence import Sequence, SequencePlayer, Block, fmt_beats
 from ui.timeline import TimelineStrip
 from core.fft import FFTProcessor
 from core.live_input import LiveInput, list_sources, LIVE_SR
-from core.layer import Layer, LayerManager, MAX_VISUAL_LAYERS, BLEND_ADDITIVE, BLEND_NORMAL
+from core.layer import Layer, LayerManager, new_lfo, MAX_VISUAL_LAYERS, BLEND_ADDITIVE, BLEND_NORMAL
 from render.images import IMAGE_FILTER, is_readable
+from ui.lfo_popup import LfoButton, LfoPopup
 from ui.preview import PreviewWidget
 from ui.output_window import OutputWindow
 from config.defaults import (
@@ -50,7 +51,7 @@ from config.defaults import (
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
     SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
     BAND_LO_HZ, BAND_HI_HZ,
-    PSY_SPEED, PSY_SAT, AUTO_SPEED, AUTO_AMOUNT, AUTO_BEAT_DIVISIONS,
+    PSY_SPEED, PSY_SAT,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
     JUL_ZOOM, JUL_BREATHE, JUL_GLOW, JUL_ROTATE, JUL_MORPH, JUL_INVERT,
     EYE_PUPIL, EYE_IRIS, EYE_CRYPTS, EYE_UNDUL, EYE_WARP, EYE_SLIT,
@@ -285,37 +286,72 @@ class MainWindow(QMainWindow):
         h.addWidget(sl)
         h.addWidget(sb)
 
-        # Auto-LFO toggle (proto `~`): sweeps this slider around its value-at-toggle.
+        # LFO button (`~`): opens this slider's own LFO settings.
         if auto:
-            ab = QPushButton("~")
-            ab.setCheckable(True)
-            ab.setFixedWidth(26)
-            ab.setToolTip("Auto-sweep (LFO)")
+            ab = LfoButton()
             h.addWidget(ab)
-            entry = {"sl": sl, "sb": sb, "btn": ab, "field": None, "flo": 0.0, "fhi": 1.0}
+            entry = {"sl": sl, "sb": sb, "btn": ab, "label": label,
+                     "field": None, "flo": 0.0, "fhi": 1.0}
             self._auto_rows.append(entry)
-
-            def _toggle(checked, e=entry):
-                # Disable the manual slider while the LFO drives the field.
-                e["sl"].setEnabled(not checked)
-                if self._loading or e["field"] is None:
-                    return
-                layer = self._lm.selected()
-                if layer is None:
-                    return
-                if checked:
-                    # Store the sweep spec on the LAYER (field-unit range + phase) so
-                    # the renderer evaluates it every frame — preview AND export.
-                    layer.auto[e["field"]] = [e["flo"], e["fhi"],
-                                              float(np.random.random()) * 6.2832]
-                else:
-                    layer.auto.pop(e["field"], None)
-                    self._on_params_changed()   # restore the slider's base value
-            ab.toggled.connect(_toggle)
+            ab.open_requested.connect(lambda e=entry: self._open_lfo(e))
+            ab.toggle_requested.connect(lambda e=entry: self._toggle_lfo(e))
 
         lbl = QLabel(label)
         layout.addRow(lbl, container)
         return sl, lbl, container
+
+    # ── LFO (one per slider) ─────────────────────────────────────
+    def _lfo_on(self, e: dict, layer: Layer) -> bool:
+        return bool(layer.lfo.get(e["field"], {}).get("on"))
+
+    def _refresh_lfo_row(self, e: dict, layer: Layer):
+        """Green `~` and locked slider while the LFO drives the field."""
+        on = self._lfo_on(e, layer)
+        e["btn"].set_active(on)
+        e["sl"].setEnabled(not on)
+        e["sb"].setEnabled(not on)
+
+    def _set_lfo(self, e: dict, on: bool):
+        layer = self._lm.selected()
+        if layer is None or e["field"] is None:
+            return
+        # Settings survive switching off: the spec lives on the LAYER, in field units,
+        # and the renderer evaluates it every frame — preview AND export.
+        spec = layer.lfo.setdefault(e["field"], new_lfo(e["flo"], e["fhi"]))
+        spec["on"] = on
+        self._refresh_lfo_row(e, layer)
+        if not on:
+            self._on_params_changed()       # back to the slider's own value
+
+    def _toggle_lfo(self, e: dict):
+        layer = self._lm.selected()
+        if layer is not None:
+            self._set_lfo(e, not self._lfo_on(e, layer))
+
+    def _open_lfo(self, e: dict):
+        """Click on `~`: switch the LFO on if it was never set, and show its settings."""
+        layer = self._lm.selected()
+        if layer is None or e["field"] is None:
+            return
+        if e["field"] not in layer.lfo:
+            self._set_lfo(e, True)
+        pop = LfoPopup(self)
+        pop.setAttribute(Qt.WA_DeleteOnClose)
+        pop.load(e["label"].split(" (")[0], layer.lfo[e["field"]], self._lfo_on(e, layer),
+                 (e["sl"].minimum(), e["sl"].maximum()), (e["flo"], e["fhi"]))
+        pop.toggled.connect(lambda on: self._set_lfo(e, on))
+        pop.apply_to_all.connect(lambda: self._lfo_apply_to_all(e["field"]))
+        self._lfo_popup = pop
+        pop.show_beside(e["btn"])
+
+    def _lfo_apply_to_all(self, field_name: str):
+        layer = self._lm.selected()
+        src = layer.lfo.get(field_name) if layer is not None else None
+        if src is None:
+            return
+        for s in layer.lfo.values():
+            if s["on"]:
+                s.update({k: src[k] for k in ("shape", "speed", "pause", "sync", "beats")})
 
     def _fit_panel_width(self):
         sc = self._panel_scroll
@@ -357,7 +393,6 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self):
         self._auto_rows: list[dict] = []   # auto-LFO registry (populated by _make_slider_row)
-        self._auto_t: float = 0.0
         central = QWidget()
         self.setCentralWidget(central)
         root = QHBoxLayout(central)
@@ -890,37 +925,6 @@ class MainWindow(QMainWindow):
             bd_f, "Limite médium/aigu (Hz)", 300, 8000, BAND_HI_HZ, self._on_params_changed)
         pl.addWidget(self._band_group)
 
-        # ── Auto (LFO global : vitesse + ampleur des sweeps `~`) ──
-        self._auto_group = QGroupBox("Auto (LFO)")
-        au_f = QFormLayout(self._auto_group)
-        self._row_auto_speed = self._make_slider_row(
-            au_f, "Vitesse (×0.01)", 5, 150, int(AUTO_SPEED * 100), self._on_params_changed)
-        self._row_auto_amount = self._make_slider_row(
-            au_f, "Ampleur (×0.01)", 0, 100, int(AUTO_AMOUNT * 100), self._on_params_changed)
-        self._chk_auto_sync = QCheckBox("Calé sur le tempo")
-        self._chk_auto_sync.setToolTip("Un cycle LFO = N temps de l'horloge (Link ou BPM)\n"
-                                       "au lieu de la Vitesse ; démarre sur le temps 1")
-        self._chk_auto_sync.stateChanged.connect(self._on_params_changed)
-        self._chk_auto_sync.toggled.connect(
-            lambda on: self._sl(self._row_auto_speed).setEnabled(not on))
-        au_f.addRow("", self._chk_auto_sync)
-        self._combo_auto_beats = QComboBox()
-        for label, beats in AUTO_BEAT_DIVISIONS:
-            self._combo_auto_beats.addItem(label, beats)
-        self._combo_auto_beats.setCurrentIndex(3)        # 1 mesure
-        self._combo_auto_beats.currentIndexChanged.connect(self._on_params_changed)
-        au_f.addRow("Cycle", self._combo_auto_beats)
-        self._row_auto_pause = self._make_slider_row(
-            au_f, "Pause (×0.01)", 0, 100, 0, self._on_params_changed)
-        self._chk_auto_wrap = QCheckBox("Tours (boucle)")
-        self._chk_auto_wrap.setToolTip("Boucle au lieu d'aller-retour")
-        self._chk_auto_wrap.setToolTip(
-            "Chaque paramètre auto parcourt toute sa plage min→max puis reboucle.\n"
-            "Sans couture pour Rotation / Teinte. Ampleur et Pause ignorées.")
-        self._chk_auto_wrap.stateChanged.connect(self._on_params_changed)
-        au_f.addRow("", self._chk_auto_wrap)
-        pl.addWidget(self._auto_group)
-
         # ── Psy global (modes 12-15) ──
         self._psy_group = QGroupBox("Psy — global")
         ps_f = QFormLayout(self._psy_group)
@@ -1116,7 +1120,7 @@ class MainWindow(QMainWindow):
                 "panel_width", self._splitter.sizes()[0]))
 
         # Map each auto-capable row to the LAYER FIELD it drives (+ that field's range
-        # in field units). The renderer reads layer.auto and sweeps them per frame.
+        # in field units). The renderer reads layer.lfo and sweeps them per frame.
         self._register_auto_fields()
 
     def _register_auto_fields(self):
@@ -1437,17 +1441,8 @@ class MainWindow(QMainWindow):
         self._sl(self._row_band_high).setValue(int(layer.band_gain_high * 100))
         self._sl(self._row_band_lo_hz).setValue(int(layer.band_lo_hz))
         self._sl(self._row_band_hi_hz).setValue(int(layer.band_hi_hz))
-        self._sl(self._row_auto_speed).setValue(int(layer.auto_speed * 100))
-        self._sl(self._row_auto_amount).setValue(int(layer.auto_amount * 100))
-        self._sl(self._row_auto_pause).setValue(int(layer.auto_pause * 100))
-        self._chk_auto_wrap.setChecked(layer.auto_wrap)
-        self._chk_auto_sync.setChecked(layer.auto_sync)
-        i = self._combo_auto_beats.findData(layer.auto_beats)
-        self._combo_auto_beats.setCurrentIndex(i if i >= 0 else 3)
-        for _e in self._auto_rows:                 # reflect this layer's active sweeps
-            _on = _e.get("field") in layer.auto
-            _e["btn"].setChecked(_on)
-            _e["sl"].setEnabled(not _on)
+        for _e in self._auto_rows:                 # reflect this layer's LFOs
+            self._refresh_lfo_row(_e, layer)
         self._chk_mirror.setChecked(layer.mirror)
 
         # halo
@@ -1571,12 +1566,6 @@ class MainWindow(QMainWindow):
         layer.band_gain_high = self._sl(self._row_band_high).value() / 100
         layer.band_lo_hz = self._sl(self._row_band_lo_hz).value()
         layer.band_hi_hz = self._sl(self._row_band_hi_hz).value()
-        layer.auto_speed = self._sl(self._row_auto_speed).value() / 100
-        layer.auto_amount = self._sl(self._row_auto_amount).value() / 100
-        layer.auto_pause = self._sl(self._row_auto_pause).value() / 100
-        layer.auto_wrap = self._chk_auto_wrap.isChecked()
-        layer.auto_sync = self._chk_auto_sync.isChecked()
-        layer.auto_beats = float(self._combo_auto_beats.currentData())
         layer.mirror = self._chk_mirror.isChecked()
         layer.halo_r_base = self._sl(self._row_hs_r_base).value() / 100
         layer.halo_amplitude = self._sl(self._row_hs_amplitude).value() / 100
