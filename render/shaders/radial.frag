@@ -104,6 +104,9 @@ uniform float u_sine_amp;         // modes 6/9: max displacement, fraction of he
 uniform float u_sine_gap;         // mode 6: spline base radius / center circle radius
 uniform int   u_sine_glow;        // modes 6/9: glow passes (1-8)
 uniform float u_sine_fill;        // modes 6/9: interior fill opacity
+uniform vec3  u_core_color;       // modes 6/9: colour of the stroke core
+uniform float u_core_mix;         // modes 6/9: core colour strength (0 = glow colour)
+uniform float u_view_zoom;        // mode 9: view zoom, before symmetry / polar (1 = off)
 uniform float u_sine_mean;        // modes 6/9: mean deformation → amplitude palette colour
 uniform int   u_center_pixel;     // mode 6: center image pixelation block (px, 1 = off)
 uniform float u_res_y;            // canvas height in pixels
@@ -295,13 +298,14 @@ vec2 spline_eval(float s, bool closed) {
 // Glow stroke stack: widest / dimmest pass first, narrowest / whitest last. Each
 // pass overwrites what is under it (no blending inside the overlay), as the PIL
 // renderer this replaces did. d_px = distance to the curve in pixels.
-vec4 sine_strokes(vec4 ov, float d_px, vec3 c) {
+// px_k = stroke width factor (1 = nominal, follows the view zoom).
+vec4 sine_strokes(vec4 ov, float d_px, vec3 c, float px_k) {
     int g = clamp(u_sine_glow, 1, 8);
     for (int p = 8; p >= 1; p--) {
         if (p > g) continue;
         float frac = 1.0 - float(p - 1) / float(max(g - 1, 1));
-        float cov  = clamp(float(p) * 1.5 + 0.5 - d_px, 0.0, 1.0);   // width = 3p px
-        ov = mix(ov, vec4(mix(c, vec3(1.0), frac * 0.65), (40.0 + frac * 215.0) / 255.0), cov);
+        float cov  = clamp(float(p) * 1.5 * px_k + 0.5 - d_px, 0.0, 1.0);   // width = 3p px
+        ov = mix(ov, vec4(mix(c, u_core_color, frac * u_core_mix), (40.0 + frac * 215.0) / 255.0), cov);
     }
     return ov;
 }
@@ -335,7 +339,8 @@ int bar_index_x(float uv_x) {
 // ────────────────────────────────────────────────────────────────
 void main() {
     float out_a = 1.0;
-    vec2 v_uv = polarWarp(kaleido(v_uv0, u_symmetry));
+    vec2 uv_z = (u_view_zoom == 1.0) ? v_uv0 : (v_uv0 - 0.5) / u_view_zoom + 0.5;
+    vec2 v_uv = polarWarp(kaleido(uv_z, u_symmetry));
     vec2 bg_uv = v_uv;
     if (u_bg_pulse_enabled == 1 && u_has_bg == 1) {
         float zoom = 1.0 + u_pulse * u_pulse_intensity * u_bg_pulse_intensity * 0.10;
@@ -682,18 +687,25 @@ void main() {
         float span = min(u_aspect / max(abs(rc), 1e-3), 1.0 / max(abs(rs), 1e-3));
         vec2 v_uv = vec2(rq.x / span, rq.y) + 0.5;
         float n    = float(u_spline_n);
-        float w_px = u_res_y * span;
+        float ry   = u_res_y * u_view_zoom;          // screen px per unit of height
+        float w_px = ry * span;
         float s    = clamp(v_uv.x, 0.0, 1.0) * (n - 1.0);
-        vec2  dv   = spline_eval(s, false) * (u_sine_amp * u_res_y);   // px, px / index
+        vec2  dv   = spline_eval(s, false) * (u_sine_amp * ry);        // px, px / index
         float slope = dv.y * (n - 1.0) / w_px;                          // px / px
-        float dy   = abs(v_uv.y - 0.5) * u_res_y;
+        // Zoomed out, the ends of the line come into view: close the curve there
+        // instead of stretching its last value forever (off at zoom >= 1).
+        float past = max(abs(rq.x) - 0.5 * span, 0.0);
+        float k_end = clamp((1.0 - u_view_zoom) * 10.0, 0.0, 1.0);
+        dv.x *= mix(1.0, 1.0 - smoothstep(0.0, 0.15, past), k_end);
+        float dy   = abs(v_uv.y - 0.5) * ry;
         float d_px = abs(dy - dv.x) / sqrt(1.0 + slope * slope);
 
         vec3 c = (u_pal_mode == 1) ? pal(s / max(n - 1.0, 1.0))
                                    : pal(clamp(u_sine_mean, 0.0, 1.0));
         vec4 ov = vec4(c, u_sine_fill) * clamp(dv.x - dy + 0.5, 0.0, 1.0)
                   * step(0.0001, u_sine_fill);
-        ov = sine_strokes(ov, d_px, c);
+        ov = sine_strokes(ov, d_px, c, u_view_zoom);
+        ov.a *= mix(1.0, 1.0 - smoothstep(0.10, 0.20, past), k_end);
         color = mix(color, ov.rgb, ov.a);
 
     // ── Halo Sine — closed spline around the center circle, ring + center image ──
@@ -720,7 +732,7 @@ void main() {
         float in_fill = clamp((r_curve - dist) / px + 0.5, 0.0, 1.0)
                       * clamp((dist - u_halo_r_base) / px + 0.5, 0.0, 1.0);
         vec4 ov = vec4(c, u_sine_fill) * in_fill * step(0.0001, u_sine_fill);
-        ov = sine_strokes(ov, d_px, c);
+        ov = sine_strokes(ov, d_px, c, 1.0);
         color = mix(color, ov.rgb, ov.a);
         float cov6 = ov.a;
 

@@ -183,6 +183,13 @@ POLAR_KICK = 1.0
 # Polar rotation angle in turns (0..1 = 0..360°). Animate it with the auto-LFO
 # ("tours" mode = continuous spin).
 POLAR_ROT = 0.0
+# Core of the sine strokes (modes 6/9/16): how much of the core colour is mixed into
+# the brightest pass. Colour = white, the glow colour itself, or a custom one.
+CORE_MIX = 0.65
+CORE_WHITE, CORE_GLOW, CORE_CUSTOM = 0, 1, 2
+# View zoom (mode 9): applied BEFORE symmetry / polar, so zooming out brings the
+# off-screen parts of the figure into the frame. 1 = off.
+VIEW_ZOOM = 1.0
 # Per-band gains on the energy FED TO THE EFFECT ONLY (u_bass/u_mid/u_high).
 # These NEVER touch the played-back audio — only the reactivity computation.
 BAND_GAIN_LOW  = 1.0

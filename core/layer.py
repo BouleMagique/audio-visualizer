@@ -29,7 +29,7 @@ from config.defaults import (
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
     SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
     BAND_LO_HZ, BAND_HI_HZ, BAND_FADE, BAND_LO_HZ_LEGACY, BAND_HI_HZ_LEGACY,
-    AUTO_SPEED, AUTO_AMOUNT,
+    AUTO_SPEED, AUTO_AMOUNT, CORE_MIX, CORE_WHITE, VIEW_ZOOM,
     PSY_SPEED, PSY_SAT,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
     JUL_ZOOM, JUL_BREATHE, JUL_GLOW, JUL_ROTATE, JUL_MORPH, JUL_INVERT,
@@ -186,6 +186,10 @@ class Layer:
     halo_fill_opacity: float = HALO_SINE_FILL_OPACITY
     halo_spline_gap: float = HALO_SINE_SPLINE_GAP
     halo_pixel_size: int = HALO_SINE_PIXEL_SIZE
+    core_mode: int = CORE_WHITE        # stroke core: white / glow colour / custom
+    core_mix: float = CORE_MIX         # core colour strength 0-1
+    core_color: list = field(default_factory=lambda: [1.0, 1.0, 1.0])
+    view_zoom: float = VIEW_ZOOM       # Flat Sine: zoom of the whole figure
 
     # ── Halo Peaks (mode 16) ──
     peak_cut_db: float = PEAK_CUT_DB

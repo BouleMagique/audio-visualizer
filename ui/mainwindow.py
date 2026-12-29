@@ -50,7 +50,7 @@ from config.defaults import (
     NUKE_KICK_THRESHOLD, NUKE_SPEED, NUKE_LIFE, NUKE_WIDTH, NUKE_FLASH, NUKE_BG,
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
     SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
-    BAND_LO_HZ, BAND_HI_HZ,
+    BAND_LO_HZ, BAND_HI_HZ, CORE_MIX, CORE_GLOW, CORE_CUSTOM, VIEW_ZOOM,
     PSY_SPEED, PSY_SAT,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
     JUL_ZOOM, JUL_BREATHE, JUL_GLOW, JUL_ROTATE, JUL_MORPH, JUL_INVERT,
@@ -785,7 +785,7 @@ class MainWindow(QMainWindow):
         self._update_freq_ui(cqt=False)
 
         # ── Halo Sine ──
-        self._halo_sine_group = QGroupBox("Halo Sine")
+        self._halo_sine_group = QGroupBox("Sine (halo / plat)")
         hsf = QFormLayout(self._halo_sine_group)
         self._row_hs_r_base = self._make_slider_row(
             hsf, "Rayon base (×0.01)", 5, 70, int(HALO_SINE_R_BASE * 100),
@@ -802,6 +802,25 @@ class MainWindow(QMainWindow):
             self._on_params_changed, auto=True)
         self._row_hs_fill = self._make_slider_row(
             hsf, "Remplissage (×0.01)", 0, 100, int(HALO_SINE_FILL_OPACITY * 100),
+            self._on_params_changed, auto=True)
+        # Stroke core colour (the white line in the middle of the glow)
+        core = QWidget()
+        core_h = QHBoxLayout(core)
+        core_h.setContentsMargins(0, 0, 0, 0)
+        self._combo_core = QComboBox()
+        self._combo_core.addItems(["Blanc", "Couleur du glow", "Couleur perso"])
+        self._combo_core.currentIndexChanged.connect(self._on_core_changed)
+        self._btn_core = QPushButton("Choisir…")
+        self._btn_core.clicked.connect(self._pick_core_color)
+        self._core_color = [1.0, 1.0, 1.0]
+        core_h.addWidget(self._combo_core, 1)
+        core_h.addWidget(self._btn_core)
+        hsf.addRow("Cœur", core)
+        self._row_core_mix = self._make_slider_row(
+            hsf, "Intensité cœur (×0.01)", 0, 100, int(CORE_MIX * 100),
+            self._on_params_changed, auto=True)
+        self._row_view_zoom = self._make_slider_row(
+            hsf, "Zoom vue (×0.01)", 25, 200, int(VIEW_ZOOM * 100),
             self._on_params_changed, auto=True)
         self._row_hs_gap = self._make_slider_row(
             hsf, "Distance sine (×0.01)", 10, 250, int(HALO_SINE_SPLINE_GAP * 100),
@@ -1154,6 +1173,8 @@ class MainWindow(QMainWindow):
             (self._row_hs_glow,    "halo_glow_layers", 1, 8),
             (self._row_hs_decay,   "halo_smoothing_decay", 0.0, 0.99),
             (self._row_hs_fill,    "halo_fill_opacity", 0.0, 1.0),
+            (self._row_core_mix,   "core_mix",       0.0, 1.0),
+            (self._row_view_zoom,  "view_zoom",      0.25, 2.0),
             (self._row_hs_gap,     "halo_spline_gap", 0.1, 2.5),
             (self._row_tunnel_rings, "tunnel_rings", 1, 16),
             (self._row_tunnel_speed, "tunnel_speed", 0.1, 4.0),
@@ -1480,6 +1501,11 @@ class MainWindow(QMainWindow):
         self._sl(self._row_hs_glow).setValue(layer.halo_glow_layers)
         self._sl(self._row_hs_decay).setValue(int(layer.halo_smoothing_decay * 100))
         self._sl(self._row_hs_fill).setValue(int(layer.halo_fill_opacity * 100))
+        self._core_color = list(layer.core_color)
+        self._combo_core.setCurrentIndex(layer.core_mode)
+        self._refresh_core_ui()
+        self._sl(self._row_core_mix).setValue(round(layer.core_mix * 100))
+        self._sl(self._row_view_zoom).setValue(round(layer.view_zoom * 100))
         self._sl(self._row_hs_gap).setValue(int(layer.halo_spline_gap * 100))
         self._sl(self._row_hs_pixel).setValue(layer.halo_pixel_size)
         self._sl(self._row_pk_cut).setValue(int(layer.peak_cut_db))
@@ -1601,6 +1627,10 @@ class MainWindow(QMainWindow):
         layer.halo_glow_layers = self._sl(self._row_hs_glow).value()
         layer.halo_smoothing_decay = self._sl(self._row_hs_decay).value() / 100
         layer.halo_fill_opacity = self._sl(self._row_hs_fill).value() / 100
+        layer.core_mode = self._combo_core.currentIndex()
+        layer.core_color = list(self._core_color)
+        layer.core_mix = self._sl(self._row_core_mix).value() / 100
+        layer.view_zoom = self._sl(self._row_view_zoom).value() / 100
         layer.halo_spline_gap = self._sl(self._row_hs_gap).value() / 100
         layer.halo_pixel_size = self._sl(self._row_hs_pixel).value()
         layer.peak_cut_db = float(self._sl(self._row_pk_cut).value())
@@ -1707,6 +1737,7 @@ class MainWindow(QMainWindow):
         self._set_row_visible(self._row_hs_decay,  viz_type != 16)
         self._set_row_visible(self._row_hs_r_base, is_halo_circle)
         self._set_row_visible(self._row_hs_gap,    is_halo_circle)
+        self._set_row_visible(self._row_view_zoom, viz_type == 9)
         self._set_row_visible(self._row_hs_pixel,  is_halo_circle)
         self._tunnel_group.setVisible(is_tunnel)
         self._nuke_group.setVisible(viz_type in _NUKE_MODES)
@@ -1753,6 +1784,23 @@ class MainWindow(QMainWindow):
         if col.isValid():
             self._custom_palette_amp[idx] = [col.redF(), col.greenF(), col.blueF()]
             self._refresh_pal_buttons(self._amp_buttons, self._custom_palette_amp)
+            self._on_params_changed()
+
+    def _refresh_core_ui(self):
+        mode = self._combo_core.currentIndex()
+        self._btn_core.setVisible(mode == CORE_CUSTOM)
+        self._refresh_pal_buttons([self._btn_core], [self._core_color])
+        self._set_row_visible(self._row_core_mix, mode != CORE_GLOW)
+
+    def _on_core_changed(self):
+        self._refresh_core_ui()
+        self._on_params_changed()
+
+    def _pick_core_color(self):
+        col = QColorDialog.getColor(QColor.fromRgbF(*self._core_color), self, "Couleur du cœur")
+        if col.isValid():
+            self._core_color = [col.redF(), col.greenF(), col.blueF()]
+            self._refresh_core_ui()
             self._on_params_changed()
 
     def _pick_freq_color(self, idx: int):

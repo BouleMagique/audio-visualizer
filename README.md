@@ -67,7 +67,7 @@ python main.py
 | Halo Sine | Catmull-Rom spline ring with glow, fill and center image |
 | Halo Bass 2 | EMA-smoothed neon waterfall |
 | Tunnel Arcade | SDF polygon tunnel, kick warp, chromatic aberration |
-| Sine Plat | Horizontal mirrored waveform |
+| Sine Plat | Horizontal mirrored waveform, with a view zoom that also shows what symmetry pushes off-screen |
 | Nuclear Shockwave | Concentric kick-triggered shockwaves |
 | Void Pull | Spiral with gravity-pull on kick |
 

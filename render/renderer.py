@@ -8,7 +8,7 @@ from PIL import Image
 from render.images import open_image
 from config.defaults import (
     CIRCLE_RADIUS_RATIO, BAR_WIDTH, PALETTES, SENSITIVITY,
-    FREQ_MIN, FREQ_MAX,
+    FREQ_MIN, FREQ_MAX, CORE_WHITE, CORE_CUSTOM,
 )
 from core.layer import Layer, BGLayer, LayerManager, BLEND_ADDITIVE, apply_auto_lfo
 from render.modes import HaloSineMode, FlatSineMode
@@ -413,6 +413,13 @@ class Renderer:
         self.prog["u_mirror"].value = int(layer.mirror)
         self.prog["u_pal_mode"].value = int(layer.pal_mode)
         self.prog["u_halo_r_base"].value = float(layer.halo_r_base)
+        # Flat Sine only for now: the other modes are drawn for the visible frame.
+        self.prog["u_view_zoom"].value = (max(float(layer.view_zoom), 0.05)
+                                          if viz_type == 9 else 1.0)
+        self.prog["u_core_color"].value = (tuple(layer.core_color)
+                                           if layer.core_mode == CORE_CUSTOM else (1.0, 1.0, 1.0))
+        self.prog["u_core_mix"].value = (float(layer.core_mix)
+                                         if layer.core_mode in (CORE_WHITE, CORE_CUSTOM) else 0.0)
         self.prog["u_flash_enabled"].value = int(layer.flash)
         self.prog["u_flash_intensity"].value = float(layer.flash_intensity)
 
