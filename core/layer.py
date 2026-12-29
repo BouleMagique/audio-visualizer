@@ -26,6 +26,7 @@ from config.defaults import (
     NUKE_KICK_THRESHOLD, NUKE_SPEED, NUKE_LIFE, NUKE_WIDTH, NUKE_FLASH, NUKE_BG,
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
     SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
+    BAND_LO_HZ, BAND_HI_HZ, BAND_FADE, BAND_LO_HZ_LEGACY, BAND_HI_HZ_LEGACY,
     AUTO_SPEED, AUTO_AMOUNT,
     PSY_SPEED, PSY_SAT,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
@@ -46,6 +47,18 @@ _id_counter = count(1)
 
 def _default_palette() -> list:
     return [list(c) for c in list(PALETTES.values())[0]]
+
+
+def migrate_layer_dict(d: dict) -> dict:
+    """Bring the raw fields of a saved layer up to date (returns a new dict), so
+    presets from older versions keep the look they were made with."""
+    d = dict(d)
+    # Band gains used to cut the bars by position, not by frequency.
+    if "band_lo_hz" not in d:
+        d["band_fade"] = 0.0
+    d.setdefault("band_lo_hz", BAND_LO_HZ_LEGACY)
+    d.setdefault("band_hi_hz", BAND_HI_HZ_LEGACY)
+    return d
 
 
 def apply_auto_lfo(layer, t: float, beat: float | None = None) -> None:
@@ -121,9 +134,12 @@ class Layer:
     polar_log: bool = POLAR_LOG        # log-polar tunnel
     polar_kick: float = POLAR_KICK     # log-polar kick zoom amount (0 = off)
     polar_rot: float = POLAR_ROT       # polar rotation angle, turns (0..1)
-    band_gain_low: float = BAND_GAIN_LOW    # effect-only gain on u_bass
-    band_gain_mid: float = BAND_GAIN_MID    # effect-only gain on u_mid
-    band_gain_high: float = BAND_GAIN_HIGH  # effect-only gain on u_high
+    band_gain_low: float = BAND_GAIN_LOW    # effect-only gains, per frequency band
+    band_gain_mid: float = BAND_GAIN_MID
+    band_gain_high: float = BAND_GAIN_HIGH
+    band_lo_hz: int = BAND_LO_HZ            # low | mid limit
+    band_hi_hz: int = BAND_HI_HZ            # mid | high limit
+    band_fade: float = BAND_FADE            # fade between bands, octaves (old presets: 0)
     # Auto-LFO: {field_name: [lo, hi, phase]} in field units, evaluated per frame
     # by apply_auto_lfo() in the renderer — so it drives both preview AND export.
     auto: dict = field(default_factory=dict)

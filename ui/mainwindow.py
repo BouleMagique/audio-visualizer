@@ -49,6 +49,7 @@ from config.defaults import (
     NUKE_KICK_THRESHOLD, NUKE_SPEED, NUKE_LIFE, NUKE_WIDTH, NUKE_FLASH, NUKE_BG,
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
     SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
+    BAND_LO_HZ, BAND_HI_HZ,
     PSY_SPEED, PSY_SAT, AUTO_SPEED, AUTO_AMOUNT, AUTO_BEAT_DIVISIONS,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
     JUL_ZOOM, JUL_BREATHE, JUL_GLOW, JUL_ROTATE, JUL_MORPH, JUL_INVERT,
@@ -883,6 +884,10 @@ class MainWindow(QMainWindow):
         self._row_band_high = self._make_slider_row(
             bd_f, "Gain aigu (×0.01)", 0, 300, int(BAND_GAIN_HIGH * 100),
             self._on_params_changed, auto=True)
+        self._row_band_lo_hz = self._make_slider_row(
+            bd_f, "Limite grave/médium (Hz)", 40, 1000, BAND_LO_HZ, self._on_params_changed)
+        self._row_band_hi_hz = self._make_slider_row(
+            bd_f, "Limite médium/aigu (Hz)", 300, 8000, BAND_HI_HZ, self._on_params_changed)
         pl.addWidget(self._band_group)
 
         # ── Auto (LFO global : vitesse + ampleur des sweeps `~`) ──
@@ -1430,6 +1435,8 @@ class MainWindow(QMainWindow):
         self._sl(self._row_band_low).setValue(int(layer.band_gain_low * 100))
         self._sl(self._row_band_mid).setValue(int(layer.band_gain_mid * 100))
         self._sl(self._row_band_high).setValue(int(layer.band_gain_high * 100))
+        self._sl(self._row_band_lo_hz).setValue(int(layer.band_lo_hz))
+        self._sl(self._row_band_hi_hz).setValue(int(layer.band_hi_hz))
         self._sl(self._row_auto_speed).setValue(int(layer.auto_speed * 100))
         self._sl(self._row_auto_amount).setValue(int(layer.auto_amount * 100))
         self._sl(self._row_auto_pause).setValue(int(layer.auto_pause * 100))
@@ -1562,6 +1569,8 @@ class MainWindow(QMainWindow):
         layer.band_gain_low = self._sl(self._row_band_low).value() / 100
         layer.band_gain_mid = self._sl(self._row_band_mid).value() / 100
         layer.band_gain_high = self._sl(self._row_band_high).value() / 100
+        layer.band_lo_hz = self._sl(self._row_band_lo_hz).value()
+        layer.band_hi_hz = self._sl(self._row_band_hi_hz).value()
         layer.auto_speed = self._sl(self._row_auto_speed).value() / 100
         layer.auto_amount = self._sl(self._row_auto_amount).value() / 100
         layer.auto_pause = self._sl(self._row_auto_pause).value() / 100

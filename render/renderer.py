@@ -8,6 +8,7 @@ from PIL import Image
 from render.images import open_image
 from config.defaults import (
     CIRCLE_RADIUS_RATIO, BAR_WIDTH, PALETTES, SENSITIVITY,
+    FREQ_MIN, FREQ_MAX,
 )
 from core.layer import Layer, BGLayer, LayerManager, BLEND_ADDITIVE, apply_auto_lfo
 from render.modes import HaloSineMode, FlatSineMode
@@ -26,6 +27,20 @@ _SPLINE_MAX   = 256   # max control points for modes 6/9 (UI caps halo_n_points 
 
 def _load_shader(name: str) -> str:
     return (SHADER_DIR / name).read_text()
+
+
+def _band_gain_curve(freqs: np.ndarray, layer: Layer) -> np.ndarray:
+    """Effect gain at each frequency: low / mid / high gains joined by short fades."""
+    def step(limit):
+        if layer.band_fade <= 0.0:
+            return (freqs >= limit).astype(np.float32)
+        x = np.log2(np.maximum(freqs, 1.0) / limit) / (2 * layer.band_fade) + 0.5
+        x = np.clip(x, 0.0, 1.0)
+        return x * x * (3.0 - 2.0 * x)
+    lo = max(float(layer.band_lo_hz), 1.0)
+    hi = max(float(layer.band_hi_hz), lo)
+    g = layer.band_gain_low + (layer.band_gain_mid - layer.band_gain_low) * step(lo)
+    return (g + (layer.band_gain_high - g) * step(hi)).astype(np.float32)
 
 
 class LayerState:
@@ -310,6 +325,9 @@ class Renderer:
         apply_auto_lfo(layer, time, getattr(self, "_beat", None))
 
         spec_db = getattr(bars, "spec_db", None)
+        freqs = getattr(bars, "bar_freqs", None)
+        if freqs is None:                   # plain array: assume the default log scale
+            freqs = np.geomspace(FREQ_MIN, FREQ_MAX, len(bars))
 
         # Mute: the layer keeps running (time, LFO, live shockwaves) but hears
         # silence → no bars, no pulse, no kicks.
@@ -325,21 +343,20 @@ class Renderer:
         if layer.num_bars != len(bars) and len(bars) > 1:
             xs = np.linspace(0, len(bars) - 1, layer.num_bars)
             lbars = np.interp(xs, np.arange(len(bars)), bars).astype(np.float32)
+            freqs = np.exp(np.interp(xs, np.arange(len(bars)), np.log(freqs)))
         else:
             lbars = bars
 
-        # Per-band effect gains: scale the low / mid / high thirds of the render &
-        # analysis bars — reaches EVERY mode (u_bars and the derived u_bass/mid/high
-        # + kick). Never touches the played-back audio (separate sounddevice path).
+        # Per-band effect gains, by the real FREQUENCY of each bar (whatever share of
+        # the bars the bass split gives to each band) — reaches EVERY mode. Never
+        # touches the played-back audio (separate sounddevice path).
+        raw_bars = lbars
         gl_, gm_, gh_ = layer.band_gain_low, layer.band_gain_mid, layer.band_gain_high
         if gl_ != 1.0 or gm_ != 1.0 or gh_ != 1.0:
-            lbars = lbars.copy()
-            nb = len(lbars)
-            n_lo  = max(1, int(nb * 0.30))
-            n_mid = max(n_lo + 1, int(nb * 0.70))
-            lbars[:n_lo]      *= gl_
-            lbars[n_lo:n_mid] *= gm_
-            lbars[n_mid:]     *= gh_
+            lbars = np.asarray(lbars) * _band_gain_curve(freqs, layer)
+            if spec_db is not None:         # Halo Peaks reads the fine dB spectrum
+                spec_db = spec_db + 20.0 * np.log10(
+                    np.maximum(_band_gain_curve(SPEC_FREQS, layer), 1e-10))
 
         st.fbo.use()
         self.ctx.clear(0.0, 0.0, 0.0, 1.0)
@@ -476,7 +493,7 @@ class Renderer:
         self.prog["u_bass_history2"].value = 3
 
         # Audio band decomposition + kick detection (Tunnel Arcade)
-        self._update_kick(st, layer, lbars, time, pulse)
+        self._update_kick(st, layer, lbars, time, pulse, raw_bars, freqs)
 
         # Spline modes: CPU analysis → control values, drawn by the shader
         if viz_type in (6, 9):
@@ -552,14 +569,20 @@ class Renderer:
         return st.eye_gx, st.eye_gy, st.eye_blink_amt
 
     def _update_kick(self, st: LayerState, layer: Layer, bars: np.ndarray,
-                     time: float, pulse: float) -> None:
+                     time: float, pulse: float,
+                     raw: np.ndarray, freqs: np.ndarray) -> None:
         n_used = min(len(bars), layer.num_bars)
         bar_sl = bars[:n_used] if n_used > 0 else np.zeros(1, dtype="f4")
-        n_bass = max(1, int(n_used * 0.30))
-        n_mid  = max(n_bass + 1, int(n_used * 0.70))
-        bass_v = float(np.mean(bar_sl[:n_bass]))
-        mid_v  = float(np.mean(bar_sl[n_bass:n_mid]))
-        high_v = float(np.mean(bar_sl[n_mid:]) if n_mid < n_used else 0.0)
+        # Same band limits (Hz) as the gains: a band whose gain is 0 is really silent.
+        fr, raw = freqs[:n_used], np.asarray(raw)[:n_used]
+        n_bass = max(1, int(np.searchsorted(fr, layer.band_lo_hz)))
+        n_mid  = max(n_bass + 1, int(np.searchsorted(fr, layer.band_hi_hz)))
+
+        def level(sl, gain):
+            return float(sl.mean()) * gain if len(sl) else 0.0
+        bass_v = level(raw[:n_bass], layer.band_gain_low)
+        mid_v  = level(raw[n_bass:n_mid], layer.band_gain_mid)
+        high_v = level(raw[n_mid:], layer.band_gain_high)
 
         i_lo = max(0, int(n_used * layer.tunnel_kick_freq_lo / 100.0))
         i_hi = max(i_lo + 1, int(n_used * layer.tunnel_kick_freq_hi / 100.0))
@@ -626,8 +649,6 @@ class Renderer:
             st.shock_armed = False
             st.shock_cooldown = 6                  # safety floor (~0.1 s)
 
-        # Band gains are already baked into lbars upstream (universal), so bass_v/
-        # mid_v/high_v here already reflect them — no extra multiply.
         self.prog["u_bass"].value = bass_v
         self.prog["u_mid"].value = mid_v
         self.prog["u_high"].value = high_v

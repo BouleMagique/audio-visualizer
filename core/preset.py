@@ -11,7 +11,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from core.layer import Layer
+from core.layer import Layer, migrate_layer_dict
 
 
 @dataclass
@@ -51,6 +51,7 @@ def load_preset(path: str) -> PresetData:
     valid = {f.name for f in dataclasses.fields(Layer)}
     dicts = []
     for ld in data.get("layers", []):
+        ld = migrate_layer_dict(ld)
         clean = {k: v for k, v in ld.items() if k in valid and k != "id"}
         try:
             Layer(**clean)                  # validate once

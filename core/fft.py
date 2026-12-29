@@ -21,6 +21,7 @@ class SpecBars(np.ndarray):
     """Bars array that also carries `spec_db` (SPEC_N fine log-freq dB spectrum),
     so it reaches the renderer through every existing path unchanged."""
     spec_db = None
+    bar_freqs = None      # centre frequency (Hz) of every bar
 
 
 class FFTProcessor:
@@ -102,6 +103,7 @@ class FFTProcessor:
             hi = min(max(hi, lo + 1), len(freqs))
             self._bin_ranges.append((lo, hi))
 
+        self.bar_freqs = f_centers
         self._freq_weights = np.sqrt(f_centers / self.freq_min).astype(np.float32)
 
     def _build_log_bins(self):
@@ -129,6 +131,7 @@ class FFTProcessor:
             self._bin_ranges.append((lo, hi))
             bar_freqs[i] = np.sqrt(log_edges[i] * log_edges[i + 1])
 
+        self.bar_freqs = bar_freqs
         self._freq_weights = np.sqrt(bar_freqs / self.freq_min).astype(np.float32)
 
     def process(self, samples: np.ndarray) -> tuple[np.ndarray, float]:
@@ -167,6 +170,7 @@ class FFTProcessor:
         out = self._smoothed.copy().view(SpecBars)
         pw = self._spec_W @ ((spectrum / self.fft_size) ** 2).astype(np.float32)
         out.spec_db = 10.0 * np.log10(pw + 1e-14) + self._spec_tilt
+        out.bar_freqs = self.bar_freqs
         return out, pulse
 
     def reset(self):

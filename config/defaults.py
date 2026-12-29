@@ -188,6 +188,14 @@ POLAR_ROT = 0.0
 BAND_GAIN_LOW  = 1.0
 BAND_GAIN_MID  = 1.0
 BAND_GAIN_HIGH = 1.0
+# Limits between the three bands, in Hz (low | mid | high).
+BAND_LO_HZ = 200
+BAND_HI_HZ = 2000
+BAND_FADE = 1.0 / 6.0   # half-width of the fade between two bands, octaves (0 = hard cut)
+# Presets saved before these limits existed cut the bars by POSITION (30 % / 70 %):
+# these are the matching frequencies with the default bass split (60 % / 300 Hz).
+BAND_LO_HZ_LEGACY = 76
+BAND_HI_HZ_LEGACY = 795
 # Global hue shift 0-1 (full turn) — post hue-rotation on the final colour, all modes.
 HUE = 0.0
 
