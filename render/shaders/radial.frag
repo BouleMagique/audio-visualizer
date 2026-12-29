@@ -117,7 +117,54 @@ uniform float u_res_y;            // canvas height in pixels
 
 const float PI = 3.14159265;
 
-float bar_at(int i) { return texelFetch(u_bars_tex, ivec2(i, 0), 0).r; }
+// ── Delay: per-pixel look back into the recent past ──────────────
+// u_hist: one row per HIST_DT, used as a ring. Columns: 0-511 bars, 512-516 band
+// levels (bass, mid, high, kick, kick_accum), 520-775 spline control values.
+uniform sampler2D u_hist;
+uniform int   u_delay_on;
+uniform int   u_delay_mode;     // 0 per branch, 1 continuous spiral, 2 back and forth
+uniform float u_delay;          // rows, from one symmetry branch to the next
+uniform float u_delay_radial;   // rows, per half canvas height
+uniform float u_hist_now;       // current position in the ring (rows)
+uniform float u_hist_age;       // rows since the newest stored one
+float g_back = 0.0;             // this pixel's delay, in rows (0 = now)
+// Band levels as heard by this pixel (= the uniforms without delay)
+float d_bass, d_mid, d_high, d_kick, d_kick_accum;
+
+float hist_at(int col) {
+    float n = float(textureSize(u_hist, 0).y);
+    float x = u_hist_now - clamp(g_back, u_hist_age, n - 2.0);
+    float i = floor(x);
+    int   r0 = int(mod(i, n)), r1 = int(mod(i + 1.0, n));
+    return mix(texelFetch(u_hist, ivec2(col, r0), 0).r,
+               texelFetch(u_hist, ivec2(col, r1), 0).r, x - i);
+}
+
+// c = position around the centre, aspect-corrected (before the symmetry fold)
+void setup_delay(vec2 c) {
+    d_bass = u_bass; d_mid = u_mid; d_high = u_high;
+    d_kick = u_kick; d_kick_accum = u_kick_accum;
+    if (u_delay_on == 0) return;
+    float turn = fract(atan(c.y, c.x) / 6.28318530718);       // 0..1 around the centre
+    float n = float(max(u_symmetry, 1));
+    if (u_symmetry < 2 && u_mirror == 1 && (u_viz_type == 0 || u_viz_type == 4)) {
+        n = 2.0;                                              // mirror = two branches
+        turn = fract(turn - u_rotation / 6.28318530718);
+    }
+    float k = (u_delay_mode == 1) ? turn * n : min(floor(turn * n), n - 1.0);
+    float last = (u_delay_mode == 1) ? n : n - 1.0;
+    if (u_delay_mode == 2) { last = floor(n * 0.5); k = min(k, n - k); }
+    float r = length(c) * 2.0;
+    g_back = (u_delay >= 0.0 ? k : last - k) * abs(u_delay)
+           + (u_delay_radial >= 0.0 ? r : max(1.0 - r, 0.0)) * abs(u_delay_radial);
+    if (g_back <= 0.0) return;
+    d_bass = hist_at(512); d_mid = hist_at(513); d_high = hist_at(514);
+    d_kick = hist_at(515); d_kick_accum = hist_at(516);
+}
+
+float bar_at(int i) {
+    return g_back > 0.0 ? hist_at(i) : texelFetch(u_bars_tex, ivec2(i, 0), 0).r;
+}
 
 // ── Centre image framing ─────────────────────────────────────────
 // uv: 0..1 over the circle's bounding square → 0..1 over the image.
@@ -261,7 +308,7 @@ vec3 tunnelColor(vec2 uv) {
     if (d < 0.002) return vec3(0.0);
 
     float z     = 1.0 / d;
-    float speed = u_tunnel_speed + u_bass * u_tunnel_bass_speed;
+    float speed = u_tunnel_speed + d_bass * u_tunnel_bass_speed;
 
     float rt   = fract(z * float(u_tunnel_rings) - u_time * speed);
     float ring = smoothstep(0.06, 0.0, min(rt, 1.0 - rt));
@@ -269,7 +316,7 @@ vec3 tunnelColor(vec2 uv) {
     float a     = atan(uv.y, uv.x);
     float af2   = mod(a + k * 0.5, k);
     float ef    = af2 / k;
-    float ew    = 0.022 + u_mid * 0.04;
+    float ew    = 0.022 + d_mid * 0.04;
     float edge  = smoothstep(ew, 0.0, min(ef, 1.0 - ef));
 
     float intersect = ring * edge * 2.5;
@@ -311,7 +358,7 @@ float catmull_rom(float p0, float p1, float p2, float p3, float t) {
 float spline_pt(int i, bool closed) {
     int n = u_spline_n;
     i = closed ? ((i % n) + n) % n : clamp(i, 0, n - 1);
-    return texelFetch(u_spline_tex, ivec2(i, 0), 0).r;
+    return g_back > 0.0 ? hist_at(520 + i) : texelFetch(u_spline_tex, ivec2(i, 0), 0).r;
 }
 
 // Catmull-Rom through the control points at fractional index s → (value, d/ds).
@@ -373,6 +420,7 @@ int bar_index_x(float uv_x) {
 void main() {
     float out_a = 1.0;
     vec2 uv_z = (u_view_zoom == 1.0) ? v_uv0 : (v_uv0 - 0.5) / u_view_zoom + 0.5;
+    setup_delay((uv_z - 0.5) * vec2(u_aspect, 1.0));
     vec2 v_uv = polarWarp(kaleido(uv_z, u_symmetry));
     vec2 bg_uv = v_uv;
     if (u_bg_pulse_enabled == 1 && u_has_bg == 1) {
@@ -686,7 +734,7 @@ void main() {
     } else if (u_viz_type == 8) {
         vec2 uv = (v_uv * 2.0 - 1.0) * vec2(u_aspect, 1.0);
 
-        float kick  = u_kick_accum * u_tunnel_kick_zoom;
+        float kick  = d_kick_accum * u_tunnel_kick_zoom;
         uv = uv / (1.0 + kick * 4.5);
         uv.x += kick * 0.035 * sin(u_time * 29.3);
 
@@ -696,7 +744,7 @@ void main() {
         vec3 tb = tunnelColor(uv - vec2(chroma, 0.0));
         color = vec3(tr.r, tg.g, tb.b) + bg * 0.12;
 
-        color += vec3(1.0) * clamp(u_kick * 0.30, 0.0, 0.28);
+        color += vec3(1.0) * clamp(d_kick * 0.30, 0.0, 0.28);
 
         color *= 0.92 + 0.08 * sin(v_uv.y * 900.0 * PI);
 
@@ -813,7 +861,7 @@ void main() {
         float neb    = vnoise(uvc10 * 3.0 + vec2(u_time * 0.05, u_time * 0.03)) * 0.65
                      + vnoise(uvc10 * 6.5 - vec2(u_time * 0.07, u_time * 0.04)) * 0.35;
         // Background breathes with the bass between kicks
-        float breathe = 0.55 + u_bass * 1.2 + u_kick_accum * 0.5;
+        float breathe = 0.55 + d_bass * 1.2 + d_kick_accum * 0.5;
         color = mix(u_pal0, u_pal1, neb) * (0.04 + neb * 0.10) * breathe * u_nuke_bg;
         color += u_pal0 * 0.05 * smoothstep(1.3, 0.0, r10) * breathe * u_nuke_bg;
 
@@ -881,7 +929,7 @@ void main() {
 
         // High-frequency light rays beaming out from the center
         float rayPat = pow(0.5 + 0.5 * sin(ang11 * 14.0 - u_time * 0.6), 6.0);
-        float rays   = rayPat * u_high * u_void_rays * smoothstep(1.2, 0.0, r11) * vmask;
+        float rays   = rayPat * d_high * u_void_rays * smoothstep(1.2, 0.0, r11) * vmask;
         color += rays * mix(u_pal3, vec3(1.0), 0.5);
 
         // Center flares during the gravity contraction (kick feedback)
@@ -896,22 +944,22 @@ void main() {
 
         // Domain warp: turns uniform noise into tortuous organic filaments.
         vec2 warp = vec2(pfbm(uv * 1.2 + sp * 0.2), pfbm(uv * 1.2 - sp * 0.15 + 5.0));
-        vec2 puv  = uv + warp * (u_myc_warp + u_bass * 0.5)
+        vec2 puv  = uv + warp * (u_myc_warp + d_bass * 0.5)
                   + vec2(cos(ang * 6.0 + u_time), sin(ang * 6.0)) * 0.1;
 
         float fil    = pfbm(puv * u_myc_density + sp * 0.1);
-        float lines  = abs(fract(fil * 6.0 + u_kick_accum * 0.5) - 0.5);
-        float branch = 1.0 - smoothstep(0.0, u_myc_branch + u_bass * 0.04, lines);
-        float grow   = smoothstep(2.5, 0.0, r) * (0.4 + u_myc_growth * 0.4 + u_kick_accum * 0.4);
+        float lines  = abs(fract(fil * 6.0 + d_kick_accum * 0.5) - 0.5);
+        float branch = 1.0 - smoothstep(0.0, u_myc_branch + d_bass * 0.04, lines);
+        float grow   = smoothstep(2.5, 0.0, r) * (0.4 + u_myc_growth * 0.4 + d_kick_accum * 0.4);
 
         vec3 earth = mix(vec3(0.05, 0.12, 0.04), vec3(0.4, 0.5, 0.15), fil * 0.5 + 0.5);
-        earth      = mix(earth, vec3(0.7, 0.6, 0.35), branch * u_high);
-        vec3 col   = earth * branch * grow * (1.0 + u_kick * 1.5);
+        earth      = mix(earth, vec3(0.7, 0.6, 0.35), branch * d_high);
+        vec3 col   = earth * branch * grow * (1.0 + d_kick * 1.5);
 
         // Spores: green points that pop only on kick.
         // pnoise peaks around ±0.66 (0.97 was never reached → spores invisible);
         // kick_accum (decaying) instead of the 1-frame kick so they stay visible.
-        float spore = step(0.45, pnoise(uv * 8.0 + u_time)) * u_kick_accum * u_myc_spore;
+        float spore = step(0.45, pnoise(uv * 8.0 + u_time)) * d_kick_accum * u_myc_spore;
         col += vec3(0.6, 0.9, 0.4) * spore;
 
         col += vec3(0.02, 0.04, 0.02) * (pfbm(uv * 0.5 + u_time * 0.05) * 0.5 + 0.5);
@@ -923,14 +971,14 @@ void main() {
     } else if (u_viz_type == 13) {
         vec2 uv = (v_uv - 0.5) * vec2(u_aspect, 1.0);
 
-        float zoom = u_jul_zoom + sin(u_time * u_psy_speed * u_jul_breathe) * 0.5 - u_kick_accum * 0.3;
-        float rot  = u_time * u_psy_speed * u_jul_rotate + u_bass * 0.3;
+        float zoom = u_jul_zoom + sin(u_time * u_psy_speed * u_jul_breathe) * 0.5 - d_kick_accum * 0.3;
+        float rot  = u_time * u_psy_speed * u_jul_rotate + d_bass * 0.3;
         float cs   = cos(rot), sn = sin(rot);
         uv = mat2(cs, -sn, sn, cs) * uv * zoom;
 
         // Animated constant c: this is what makes the fractal morph continuously.
-        vec2 c = vec2(-0.75 + sin(u_time * u_psy_speed * 0.13) * u_jul_morph + u_bass * 0.05,
-                       0.12 + cos(u_time * u_psy_speed * 0.11) * u_jul_morph + u_mid * 0.04);
+        vec2 c = vec2(-0.75 + sin(u_time * u_psy_speed * 0.13) * u_jul_morph + d_bass * 0.05,
+                       0.12 + cos(u_time * u_psy_speed * 0.11) * u_jul_morph + d_mid * 0.04);
 
         vec2 z = uv; float iter = 0.0; const float MAXI = 64.0; bool esc = false;
         for (float i = 0.0; i < 64.0; i++) {
@@ -942,14 +990,14 @@ void main() {
         if (esc) iter = max(iter + 1.0 - log2(0.5 * log2(dot(z, z))), 0.0);
         float m = clamp(iter / MAXI, 0.0, 1.0);
 
-        float hue    = fract(m * 2.0 + u_time * 0.05 + u_bass * 0.2 + u_hue);
+        float hue    = fract(m * 2.0 + u_time * 0.05 + d_bass * 0.2 + u_hue);
         float bright = (u_jul_invert >= 1) ? pow(m, 1.5) : pow(1.0 - m, 1.5);
-        vec3  col    = hsv2rgb(vec3(hue, 0.7 + u_high * 0.3, bright));
+        vec3  col    = hsv2rgb(vec3(hue, 0.7 + d_high * 0.3, bright));
 
         float edge = smoothstep(0.4, 0.5, m) * smoothstep(0.6, 0.5, m);
-        col += hsv2rgb(vec3(hue + 0.3, 1.0, 1.0)) * edge * u_high * u_jul_glow;
+        col += hsv2rgb(vec3(hue + 0.3, 1.0, 1.0)) * edge * d_high * u_jul_glow;
 
-        col *= 1.0 + u_kick * 1.5;   // flash on kick
+        col *= 1.0 + d_kick * 1.5;   // flash on kick
         color = pow(max(psySat(col, u_psy_sat), vec3(0.0)), vec3(0.6));
 
     // ── Alien Eye v2 — realistic almond eye, saccade scan, undulating crypts ──
@@ -981,13 +1029,13 @@ void main() {
             float vn = pfbm(uv * 3.5 + et * 0.1);
             float lines = 1.0 - smoothstep(0.0, 0.05, abs(fract(vn * 5.0) - 0.5));
             vec3 veinCol = hsv2rgb(vec3(fract(0.55 + u_hue + et * 0.05), 0.9, 1.0));
-            sclera += veinCol * lines * (0.15 + u_bass * 0.8) * smoothstep(0.15, 0.6, abs(xn));
+            sclera += veinCol * lines * (0.15 + d_bass * 0.8) * smoothstep(0.15, 0.6, abs(xn));
         }
         if (u_eye_fx_noise == 1) {
             float n = pfbm(uv * 2.5 + vec2(et * 0.15, -et * 0.1));
             n = pfbm(uv * 2.5 + n * 1.5);
             vec3 nCol = hsv2rgb(vec3(fract(n * 0.4 + u_hue + et * 0.03), 0.6, 1.0));
-            sclera = mix(sclera, sclera * 0.6 + nCol * 0.5, 0.35 * (0.4 + u_mid * 0.6));
+            sclera = mix(sclera, sclera * 0.6 + nCol * 0.5, 0.35 * (0.4 + d_mid * 0.6));
         }
         if (u_eye_fx_eyes == 1) {
             vec2 gg = fract(uv * 4.0) - 0.5;
@@ -997,13 +1045,13 @@ void main() {
             float motif = ring + pup2;
             motif *= 0.5 + 0.5 * sin(et * 3.0 + dot(floor(uv * 4.0), vec2(1.7, 2.3)));
             vec3 mCol = hsv2rgb(vec3(fract(0.75 + u_hue), 0.8, 1.0));
-            sclera += mCol * motif * (0.2 + u_high * 0.7);
+            sclera += mCol * motif * (0.2 + d_high * 0.7);
         }
         if (u_eye_fx_holo == 1) {
             float cloud = pfbm(uv * 1.8 + et * 0.08);
             float ihue = fract(cloud + uv.x * 0.3 + uv.y * 0.2 + et * 0.06 + u_hue);
             vec3 holo = hsv2rgb(vec3(ihue, 0.7, 1.0));
-            float pulse = 0.3 + 0.7 * (0.5 + 0.5 * sin(et * 2.0)) + u_kick * 0.5;
+            float pulse = 0.3 + 0.7 * (0.5 + 0.5 * sin(et * 2.0)) + d_kick * 0.5;
             sclera = mix(sclera, sclera * 0.5 + holo * 0.7, 0.4 * cloud * pulse);
         }
 
@@ -1013,9 +1061,9 @@ void main() {
         float rd = length(e);
 
         // 3. IRIS: bass domain-warp on the crypt coordinates + undulating radial fibres.
-        float irisR = u_eye_iris + u_bass * 0.02;
+        float irisR = u_eye_iris + d_bass * 0.02;
         vec2 warpUV = e + vec2(pfbm(e * 3.0 + et * 0.3), pfbm(e * 3.0 - et * 0.25 + 5.0))
-                        * (u_eye_warp * (0.15 * u_bass + 0.05));
+                        * (u_eye_warp * (0.15 * d_bass + 0.05));
         float rdW  = length(warpUV);
         float angW = atan(warpUV.y, warpUV.x);
         float radial = pfbm(vec2(angW * u_eye_crypts * 0.15, rdW * 6.0 - et * 0.6));
@@ -1025,15 +1073,15 @@ void main() {
         float hue = fract(0.58 + pfbm(e * 2.0) * 0.08 + u_hue);
         vec3 irisBase   = hsv2rgb(vec3(hue, 0.75, 0.5));
         vec3 irisBright = hsv2rgb(vec3(hue + 0.05, 0.6, 1.0));
-        vec3 iris = mix(irisBase, irisBright, cryptLines * (0.5 + u_high * 0.6));
+        vec3 iris = mix(irisBase, irisBright, cryptLines * (0.5 + d_high * 0.6));
         iris *= 0.5 + 0.5 * smoothstep(u_eye_pupil, irisR * 0.8, rd);   // dark toward centre
         float limbus = smoothstep(irisR, irisR - 0.05, rd);            // dark limbal ring
         iris *= mix(0.3, 1.0, limbus);
-        iris *= 1.0 + u_kick * 1.2;                                     // glint on kick
+        iris *= 1.0 + d_kick * 1.2;                                     // glint on kick
         float irisMask = smoothstep(irisR, irisR - 0.01, rd);
 
         // 4. PUPIL (round ↔ vertical slit via u_eye_slit), dilates on kick/bass.
-        float pupilR = u_eye_pupil + u_kick_accum * 0.08 * u_eye_dilate + u_bass * 0.02;
+        float pupilR = u_eye_pupil + d_kick_accum * 0.08 * u_eye_dilate + d_bass * 0.02;
         float slitW = pupilR * 0.35, slitH = pupilR * 2.2;
         float slitD = length(vec2(e.x / max(slitW, 1e-3), e.y / max(slitH, 1e-3))) * pupilR;
         float pupilD = mix(rd, slitD, u_eye_slit);
@@ -1066,20 +1114,20 @@ void main() {
                        pfbm(uv + vec2(5.2, 1.3) - sp * u_swp_flow * 0.8));
         vec2 rr = vec2(pfbm(uv + q * 2.0 + vec2(1.7, 9.2) + u_time * 0.1 * u_swp_mutate),
                        pfbm(uv + q * 2.0 + vec2(8.3, 2.8)));
-        float pattern = pfbm(uv + rr * (2.0 + u_bass * 1.5));
+        float pattern = pfbm(uv + rr * (2.0 + d_bass * 1.5));
 
         float turing  = smoothstep(u_swp_turing - 0.05, u_swp_turing, pattern)
                       * smoothstep(u_swp_turing + 0.3, u_swp_turing + 0.25, pattern);
-        float turing2 = smoothstep(0.5, 0.52, fract(pattern * 3.0 + u_kick_accum));
+        float turing2 = smoothstep(0.5, 0.52, fract(pattern * 3.0 + d_kick_accum));
 
-        float hue   = 0.28 + pattern * 0.15 + u_bass * 0.05 + u_hue;
-        vec3  base  = hsv2rgb(vec3(hue, 0.6 + u_mid * 0.3, 0.3 + pattern * 0.5));
+        float hue   = 0.28 + pattern * 0.15 + d_bass * 0.05 + u_hue;
+        vec3  base  = hsv2rgb(vec3(hue, 0.6 + d_mid * 0.3, 0.3 + pattern * 0.5));
         vec3  spots = hsv2rgb(vec3(hue - 0.1, 0.8, 0.7)) * turing;
-        vec3  col   = mix(base, spots, turing) * (0.5 + u_bass * 0.5);
+        vec3  col   = mix(base, spots, turing) * (0.5 + d_bass * 0.5);
 
-        col += hsv2rgb(vec3(hue + 0.2, 0.9, 1.0)) * turing2 * (0.3 + u_high * 0.5 + u_kick * 0.6) * u_swp_glow;
+        col += hsv2rgb(vec3(hue + 0.2, 0.9, 1.0)) * turing2 * (0.3 + d_high * 0.5 + d_kick * 0.6) * u_swp_glow;
 
-        col *= 1.0 + u_kick * 0.9;   // global pulse on kick
+        col *= 1.0 + d_kick * 0.9;   // global pulse on kick
         float rvig = length(uv) * 0.25;
         col *= 1.0 - smoothstep(0.7, 1.4, rvig);   // vignette
         color = pow(max(psySat(col, u_psy_sat), vec3(0.0)), vec3(0.7));

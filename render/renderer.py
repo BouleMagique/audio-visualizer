@@ -8,7 +8,7 @@ from PIL import Image
 from render.images import open_image
 from config.defaults import (
     CIRCLE_RADIUS_RATIO, BAR_WIDTH, PALETTES, SENSITIVITY,
-    FREQ_MIN, FREQ_MAX, CORE_WHITE, CORE_CUSTOM,
+    FREQ_MIN, FREQ_MAX, CORE_WHITE, CORE_CUSTOM, HIST_DT, HIST_ROWS,
 )
 from core.layer import Layer, BGLayer, LayerManager, BLEND_ADDITIVE, apply_auto_lfo
 from render.modes import HaloSineMode, FlatSineMode
@@ -21,6 +21,9 @@ _DEFAULT_PALETTE = list(PALETTES.values())[0]
 _BASS_HIST_N  = 64    # history frames
 _BASS_HIST_W  = 256   # history width (modes 5/7 read the low third of the bars)
 _BARS_MAX     = 512   # u_bars_tex width = max bars per layer
+_HIST_LEVELS  = 512   # u_hist columns: bars, then band levels, then spline values
+_HIST_SPLINE  = 520
+_HIST_W       = 776
 _BASS2_DECAY  = 0.93  # EMA decay for Halo Bass 2 (bidirectional smooth)
 _SPLINE_MAX   = 256   # max control points for modes 6/9 (UI caps halo_n_points at 256)
 
@@ -41,6 +44,32 @@ def _band_gain_curve(freqs: np.ndarray, layer: Layer) -> np.ndarray:
     hi = max(float(layer.band_hi_hz), lo)
     g = layer.band_gain_low + (layer.band_gain_mid - layer.band_gain_low) * step(lo)
     return (g + (layer.band_gain_high - g) * step(hi)).astype(np.float32)
+
+
+class DelayHistory:
+    """The last ~2 s of what a layer draws from, resampled on a fixed time grid: a
+    delay is the same at any frame rate, in the preview and in the export."""
+
+    def __init__(self, ctx: moderngl.Context):
+        self.tex = ctx.texture((_HIST_W, HIST_ROWS), 1, dtype="f4")
+        self.key = None             # layout of the rows (bar / point count)
+        self.head = 0               # grid index of the newest row
+        self.t = 0.0                # position (rows) and values of the last push
+        self.row = np.zeros(_HIST_W, dtype="f4")
+
+    def push(self, time: float, row: np.ndarray, key) -> None:
+        t = time / HIST_DT
+        if key != self.key or t < self.t:                # new layout, or clock reset
+            self.key, self.head = key, math.floor(t)
+            self.tex.write(np.tile(row, (HIST_ROWS, 1)).tobytes())
+        else:
+            head = math.floor(t)
+            for g in range(max(self.head + 1, head - HIST_ROWS + 1), head + 1):
+                k = (g - self.t) / max(t - self.t, 1e-9)
+                self.tex.write((self.row + (row - self.row) * k).astype("f4").tobytes(),
+                               viewport=(0, g % HIST_ROWS, _HIST_W, 1))
+            self.head = head
+        self.t, self.row = t, row
 
 
 class LayerState:
@@ -81,6 +110,7 @@ class LayerState:
         self.eye_next_blink = 0.0
         self.eye_double_queued = False
 
+        self.delay: DelayHistory | None = None      # created on first use
         self.bass_smooth2 = np.zeros(_BASS_HIST_W, dtype=np.float32)
         self.bass_history  = np.zeros((_BASS_HIST_N, _BASS_HIST_W), dtype=np.float32)
         self.bass_history2 = np.zeros((_BASS_HIST_N, _BASS_HIST_W), dtype=np.float32)
@@ -105,6 +135,7 @@ class LayerState:
         self.pk_t: float = 0.0
         self.flat_sine = FlatSineMode()
         # Spline control values for modes 6/9 (u_spline_tex), read with texelFetch
+        self.spline = np.zeros(_SPLINE_MAX, dtype='f4')
         self.spline_tex = ctx.texture((_SPLINE_MAX, 1), 1, dtype='f4')
 
         self.fbo: moderngl.Framebuffer | None = None
@@ -118,6 +149,8 @@ class LayerState:
             color_attachments=[self.ctx.texture((width, height), 4)])   # RGBA: layer alpha
 
     def release(self) -> None:
+        if self.delay:
+            self.delay.tex.release()
         self.bass_hist_tex.release()
         self.bass_hist2_tex.release()
         self.spline_tex.release()
@@ -520,8 +553,35 @@ class Renderer:
             self._update_spline(st, layer, lbars)
         elif viz_type == 16:
             self._update_peaks(st, layer, spec_db, time)
+        self._update_delay(st, layer, bar_data, time)
 
         self.vao.render(moderngl.TRIANGLE_STRIP)
+
+    def _update_delay(self, st: LayerState, layer: Layer, bar_data: np.ndarray,
+                      time: float) -> None:
+        # Halo Bass 1 / 2 are already a picture of the past: no delay there.
+        on = layer.mode not in (5, 7) and bool(layer.delay_ms or layer.delay_radial_ms)
+        self.prog["u_delay_on"].value = int(on)
+        self.prog["u_hist"].value = 6
+        if not on:
+            return
+        if st.delay is None:
+            st.delay = DelayHistory(self.ctx)
+        row = np.zeros(_HIST_W, dtype="f4")
+        row[:_BARS_MAX] = bar_data
+        row[_HIST_LEVELS:_HIST_LEVELS + 5] = [
+            self.prog[u].value for u in ("u_bass", "u_mid", "u_high", "u_kick", "u_kick_accum")]
+        points = 0
+        if layer.mode in (6, 9, 16):
+            points = self.prog["u_spline_n"].value
+            row[_HIST_SPLINE:] = st.spline
+        st.delay.push(time, row, (layer.mode, layer.num_bars, points))
+        st.delay.tex.use(location=6)
+        self.prog["u_delay_mode"].value = int(layer.delay_mode)
+        self.prog["u_delay"].value = float(layer.delay_ms) / 1000.0 / HIST_DT
+        self.prog["u_delay_radial"].value = float(layer.delay_radial_ms) / 1000.0 / HIST_DT
+        self.prog["u_hist_now"].value = float(st.delay.t % HIST_ROWS)
+        self.prog["u_hist_age"].value = float(st.delay.t - st.delay.head)
 
     def _update_eye(self, st: LayerState, layer: Layer, time: float) -> tuple:
         """Advance Alien Eye v2 saccade (gaze) + blink state machines.
@@ -835,6 +895,7 @@ class Renderer:
         else:
             deform = np.interp(np.linspace(0, npts - 1, n), src, st.pk_curve)
         data = deform.astype("f4")
+        st.spline = data
         st.spline_tex.write(data.tobytes())
         st.spline_tex.use(location=4)
         self.prog["u_spline_tex"].value = 4
@@ -855,6 +916,7 @@ class Renderer:
                               sensitivity=layer.sensitivity)
         data = np.zeros(_SPLINE_MAX, dtype="f4")
         data[:n] = deform
+        st.spline = data
         st.spline_tex.write(data.tobytes())
         st.spline_tex.use(location=4)
         self.prog["u_spline_tex"].value = 4

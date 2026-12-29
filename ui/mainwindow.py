@@ -51,7 +51,7 @@ from config.defaults import (
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
     SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
     BAND_LO_HZ, BAND_HI_HZ, CORE_MIX, CORE_GLOW, CORE_CUSTOM, VIEW_ZOOM,
-    FIT_LABELS, FIT_COVER,
+    FIT_LABELS, FIT_COVER, DELAY_LABELS,
     PSY_SPEED, PSY_SAT,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
     JUL_ZOOM, JUL_BREATHE, JUL_GLOW, JUL_ROTATE, JUL_MORPH, JUL_INVERT,
@@ -804,6 +804,25 @@ class MainWindow(QMainWindow):
         pf.addRow("", self._chk_mirror)
         pl.addWidget(pg)
 
+        # ── Décalage du son dans l'image ──
+        self._delay_group = QGroupBox("Décalage")
+        dl_f = QFormLayout(self._delay_group)
+        self._combo_delay = QComboBox()
+        self._combo_delay.addItems(DELAY_LABELS)
+        self._combo_delay.setToolTip(
+            "Par branche : chaque branche de la symétrie joue le son un peu après la précédente\n"
+            "Continu : le retard suit l'angle (spirale)\n"
+            "Aller-retour : monte puis redescend, sans cassure entre la dernière et la première")
+        self._combo_delay.currentIndexChanged.connect(self._on_params_changed)
+        dl_f.addRow("Mode", self._combo_delay)
+        self._row_delay = self._make_slider_row(
+            dl_f, "Entre branches (ms)", -500, 500, 0, self._on_params_changed, auto=True)
+        self._row_delay[0].setToolTip("Négatif = tourne dans l'autre sens. Symétrie 1 : un tour complet")
+        self._row_delay_radial = self._make_slider_row(
+            dl_f, "Centre → bord (ms)", -500, 500, 0, self._on_params_changed, auto=True)
+        self._row_delay_radial[0].setToolTip("L'onde part du centre. Négatif = du bord vers le centre")
+        pl.addWidget(self._delay_group)
+
         # ── Répartition fréquentielle (global) ──
         fq = QGroupBox("Répartition fréquentielle (tout le preset)")
         ff = QFormLayout(fq)
@@ -1091,6 +1110,7 @@ class MainWindow(QMainWindow):
         self._layer_base_groups = [tg, vg, pg, beats_g]
         self._layer_mode_groups = [
             self._center_group, self._custom_amp_group, self._custom_freq_group,
+            self._delay_group,
             self._halo_sine_group, self._peak_group, self._tunnel_group, self._nuke_group,
             self._void_group, self._band_group, self._psy_group, self._myc_group,
             self._jul_group, self._eye_group, self._swp_group]
@@ -1221,6 +1241,8 @@ class MainWindow(QMainWindow):
             (self._row_hs_decay,   "halo_smoothing_decay", 0.0, 0.99),
             (self._row_hs_fill,    "halo_fill_opacity", 0.0, 1.0),
             (self._row_core_mix,   "core_mix",       0.0, 1.0),
+            (self._row_delay,      "delay_ms",     -500.0, 500.0),
+            (self._row_delay_radial, "delay_radial_ms", -500.0, 500.0),
             (self._row_ctr_x,      "center_x",      -2.0, 2.0),
             (self._row_ctr_y,      "center_y",      -2.0, 2.0),
             (self._row_ctr_zoom,   "center_zoom",    0.1, 4.0),
@@ -1601,6 +1623,9 @@ class MainWindow(QMainWindow):
         self._refresh_core_ui()
         self._sl(self._row_core_mix).setValue(round(layer.core_mix * 100))
         self._sl(self._row_view_zoom).setValue(round(layer.view_zoom * 100))
+        self._combo_delay.setCurrentIndex(layer.delay_mode)
+        self._sl(self._row_delay).setValue(round(layer.delay_ms))
+        self._sl(self._row_delay_radial).setValue(round(layer.delay_radial_ms))
         self._combo_ctr_fit.setCurrentIndex(layer.center_fit)
         self._sl(self._row_ctr_x).setValue(round(layer.center_x * 100))
         self._sl(self._row_ctr_y).setValue(round(layer.center_y * 100))
@@ -1730,6 +1755,9 @@ class MainWindow(QMainWindow):
         layer.core_color = list(self._core_color)
         layer.core_mix = self._sl(self._row_core_mix).value() / 100
         layer.view_zoom = self._sl(self._row_view_zoom).value() / 100
+        layer.delay_mode = self._combo_delay.currentIndex()
+        layer.delay_ms = float(self._sl(self._row_delay).value())
+        layer.delay_radial_ms = float(self._sl(self._row_delay_radial).value())
         layer.center_fit = self._combo_ctr_fit.currentIndex()
         layer.center_x = self._sl(self._row_ctr_x).value() / 100
         layer.center_y = self._sl(self._row_ctr_y).value() / 100
@@ -1832,6 +1860,7 @@ class MainWindow(QMainWindow):
         self._set_row_visible(self._row_pulse,     is_radial)
         self._set_row_visible(self._row_rotation,  has_rotation)
         self._center_group.setVisible(is_halo)
+        self._delay_group.setVisible(viz_type not in (5, 7))
         self._halo_sine_group.setVisible(is_halo_sine)
         is_halo_circle = viz_type in (6, 16)
         self._peak_group.setVisible(viz_type in _PEAK_MODES)

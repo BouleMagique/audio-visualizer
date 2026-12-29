@@ -30,7 +30,7 @@ from config.defaults import (
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
     SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
     BAND_LO_HZ, BAND_HI_HZ, BAND_FADE, BAND_LO_HZ_LEGACY, BAND_HI_HZ_LEGACY,
-    FIT_COVER, FIT_STRETCH,
+    FIT_COVER, FIT_STRETCH, DELAY_BRANCH,
     AUTO_SPEED, AUTO_AMOUNT, CORE_MIX, CORE_WHITE, VIEW_ZOOM,
     PSY_SPEED, PSY_SAT,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
@@ -172,6 +172,10 @@ class Layer:
     band_lo_hz: int = BAND_LO_HZ            # low | mid limit
     band_hi_hz: int = BAND_HI_HZ            # mid | high limit
     band_fade: float = BAND_FADE            # fade between bands, octaves (old presets: 0)
+    # Delay of the sound across the picture (ms, negative = reversed)
+    delay_mode: int = DELAY_BRANCH
+    delay_ms: float = 0.0              # from one symmetry branch to the next
+    delay_radial_ms: float = 0.0       # from the centre to the top / bottom edge
     # LFOs: {field_name: settings} (see new_lfo), evaluated per frame by
     # apply_auto_lfo() in the renderer — so they drive both preview AND export.
     lfo: dict = field(default_factory=dict)

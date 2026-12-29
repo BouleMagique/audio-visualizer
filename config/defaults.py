@@ -190,6 +190,12 @@ CORE_WHITE, CORE_GLOW, CORE_CUSTOM = 0, 1, 2
 # View zoom (mode 9): applied BEFORE symmetry / polar, so zooming out brings the
 # off-screen parts of the figure into the frame. 1 = off.
 VIEW_ZOOM = 1.0
+# Delay: parts of the picture show the sound a little later than others, up to
+# HIST_ROWS * HIST_DT seconds. Negative = the other way round.
+HIST_DT = 1.0 / 120.0
+HIST_ROWS = 256
+DELAY_BRANCH, DELAY_SPIRAL, DELAY_PINGPONG = 0, 1, 2
+DELAY_LABELS = ["Par branche", "Continu (spirale)", "Aller-retour"]
 # Per-band gains on the energy FED TO THE EFFECT ONLY (u_bass/u_mid/u_high).
 # These NEVER touch the played-back audio — only the reactivity computation.
 BAND_GAIN_LOW  = 1.0
