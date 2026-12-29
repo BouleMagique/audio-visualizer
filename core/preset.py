@@ -12,14 +12,14 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from core.layer import Layer, migrate_layer_dict
+from core.layer import BGLayer, Layer, migrate_layer_dict
 
 
 @dataclass
 class PresetData:
     path: str
     layer_dicts: list[dict]                 # raw layer fields (fresh Layers built on demand)
-    bg: dict = field(default_factory=dict)  # opacity / zoom_reactive / zoom_intensity
+    bg: dict = field(default_factory=dict)  # BGLayer.settings(), missing keys = defaults
     bg_path: str | None = None              # resolved background image (or None)
     center_path: str | None = None          # resolved centre image (or None)
     freq: dict | None = None                # bar ↔ frequency layout (None: older preset)
@@ -32,6 +32,11 @@ class PresetData:
         """New Layer objects every call: the LFO writes into layer fields, so and
         the UI edits the nested LFO dicts, so two uses must never share anything."""
         return [Layer(**copy.deepcopy(d)) for d in self.layer_dicts]
+
+    def apply_bg(self, bg: BGLayer) -> None:
+        """Background settings (not the image). Copied: the LFO dicts get edited."""
+        for k, v in copy.deepcopy(self.bg).items():
+            setattr(bg, k, v)
 
 
 def _read_freq(raw) -> dict | None:
@@ -76,7 +81,7 @@ def load_preset(path: str) -> PresetData:
     return PresetData(
         path=str(path),
         layer_dicts=dicts,
-        bg={k: bg[k] for k in ("opacity", "zoom_reactive", "zoom_intensity") if k in bg},
+        bg={k: bg.get(k, v) for k, v in BGLayer().settings().items()},
         bg_path=_resolve(bg.get("image_path"), path),
         center_path=_resolve(data.get("center_image_path"), path),
         freq=_read_freq(data.get("freq")),

@@ -35,6 +35,10 @@ uniform float u_lissa_b;      // Lissajous Y frequency
 uniform float u_lissa_energy; // Lissajous amplitude [0..1]
 uniform float u_rotation;     // radians — applied to radial/halo modes
 uniform sampler2D u_center_texture;
+uniform int   u_ctr_fit;      // centre image: 0 cover, 1 contain, 2 stretch, 3 tile
+uniform float u_ctr_aspect;   // centre image width / height
+uniform vec2  u_ctr_offset;   // centre image offset (1 = circle radius)
+uniform float u_ctr_zoom;
 uniform int   u_has_center;   // 1 = display center image inside halo circle
 uniform sampler2D u_bass_history;  // float R32F, 256×64: col=freq, row=time (0=newest)
 uniform sampler2D u_bass_history2; // float R32F, EMA-smoothed (decay 0.93) — mode 7
@@ -114,6 +118,35 @@ uniform float u_res_y;            // canvas height in pixels
 const float PI = 3.14159265;
 
 float bar_at(int i) { return texelFetch(u_bars_tex, ivec2(i, 0), 0).r; }
+
+// ── Centre image framing ─────────────────────────────────────────
+// uv: 0..1 over the circle's bounding square → 0..1 over the image.
+vec2 center_uv(vec2 uv) {
+    if (u_ctr_fit == 2 && u_ctr_zoom == 1.0 && u_ctr_offset == vec2(0.0)) return uv;
+    vec2 q = (uv - 0.5 - u_ctr_offset * 0.5) / max(u_ctr_zoom, 0.01);
+    if (u_ctr_fit == 0) {
+        if (u_ctr_aspect > 1.0) q.x /= u_ctr_aspect; else q.y *= u_ctr_aspect;
+    } else if (u_ctr_fit != 2) {
+        if (u_ctr_aspect > 1.0) q.y *= u_ctr_aspect; else q.x /= u_ctr_aspect;
+    }
+    return q + 0.5;
+}
+// smooth_uv = the same position before pixelation (for clean mipmap selection)
+vec4 center_image(vec2 uv, vec2 smooth_uv) {
+    vec2 t = center_uv(uv);
+    if (u_ctr_fit == 3) {
+        vec2 s = center_uv(smooth_uv);
+        return textureGrad(u_center_texture, t, dFdx(s), dFdy(s));
+    }
+    return texture(u_center_texture, clamp(t, 0.0, 1.0));
+}
+// 1 on the image, 0 outside it (1-pixel edge)
+float center_cov(vec2 uv) {
+    if (u_ctr_fit == 3) return 1.0;
+    vec2 t = center_uv(uv);
+    vec2 e = (0.5 - abs(t - 0.5)) / max(fwidth(t), vec2(1e-6)) + 1.0;
+    return clamp(min(e.x, e.y), 0.0, 1.0);
+}
 
 // ── HSV → RGB ────────────────────────────────────────────────────
 vec3 hsv2rgb(vec3 c) {
@@ -520,7 +553,8 @@ void main() {
         if (u_has_center == 1) {
             vec2  uv_ctr = uv_c / base_r * 0.5 + 0.5;
             float mask   = smoothstep(base_r, base_r * 0.72, dist);
-            color = mix(color, texture(u_center_texture, clamp(uv_ctr, 0.0, 1.0)).rgb, mask);
+            vec4  img    = center_image(uv_ctr, uv_ctr);
+            color = mix(color, img.rgb, mask * center_cov(uv_ctr));
         }
 
     // ── Halo Bass — waterfall polaire (N courbes Catmull-Rom) ───────
@@ -585,7 +619,8 @@ void main() {
         if (u_has_center == 1) {
             vec2  uv_ctr = uv_c / base_r * 0.5 + 0.5;
             float mask   = smoothstep(base_r, base_r * 0.72, dist);
-            color = mix(color, texture(u_center_texture, clamp(uv_ctr, 0.0, 1.0)).rgb, mask);
+            vec4  img    = center_image(uv_ctr, uv_ctr);
+            color = mix(color, img.rgb, mask * center_cov(uv_ctr));
         }
 
     // ── Halo Bass 2 — soft neon waterfall, EMA-smoothed data ───────────────
@@ -643,7 +678,8 @@ void main() {
         if (u_has_center == 1) {
             vec2  uv_ctr = uv_c / base_r * 0.5 + 0.5;
             float mask   = smoothstep(base_r, base_r * 0.72, dist);
-            color = mix(color, texture(u_center_texture, clamp(uv_ctr, 0.0, 1.0)).rgb, mask);
+            vec4  img    = center_image(uv_ctr, uv_ctr);
+            color = mix(color, img.rgb, mask * center_cov(uv_ctr));
         }
 
     // ── Tunnel Arcade — wireframe polygon tunnel, fragment-shader only ──
@@ -670,10 +706,8 @@ void main() {
             float pd   = polyInradius(uv, float(u_tunnel_sides));
             vec2  uctr = uv / cr * 0.5 + 0.5;
             float mask = smoothstep(cr, cr * 0.82, pd);
-            if (uctr.x >= 0.0 && uctr.x <= 1.0 && uctr.y >= 0.0 && uctr.y <= 1.0) {
-                vec4 s = texture(u_center_texture, uctr);
-                color  = mix(color, s.rgb, s.a * mask);
-            }
+            vec4 s = center_image(uctr, uctr);
+            color  = mix(color, s.rgb, s.a * mask * center_cov(uctr));
         }
 
     // ── Sine Plat — horizontal spline mirrored top/bottom ──
@@ -740,12 +774,13 @@ void main() {
         float r_c = u_halo_r_base * (1.0 + 0.10 * u_pulse * u_pulse_intensity);
         if (u_has_center == 1) {
             vec2 uvt = uv_c / r_c * 0.5 + 0.5;
+            vec2 uv_smooth = uvt;
             if (u_center_pixel > 1) {
                 float blk = float(u_center_pixel) * px / (2.0 * r_c);
                 uvt = (floor(uvt / blk) + 0.5) * blk;
             }
-            float mask = clamp((r_c - dist) / px + 0.5, 0.0, 1.0);
-            color = mix(color, texture(u_center_texture, clamp(uvt, 0.0, 1.0)).rgb, mask);
+            float mask = clamp((r_c - dist) / px + 0.5, 0.0, 1.0) * center_cov(uv_smooth);
+            color = mix(color, center_image(uvt, uv_smooth).rgb, mask);
             cov6 = max(cov6, mask);
         }
 

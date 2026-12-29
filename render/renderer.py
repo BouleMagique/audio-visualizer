@@ -134,6 +134,7 @@ class Renderer:
         self._bg_texture: moderngl.Texture | None = None
         self._tex_cache: dict = {}                  # (path, mode) -> (texture, aspect)
         self._bg_img_aspect: float = 1.0
+        self._center_aspect: float = 1.0
         self._center_texture: moderngl.Texture | None = None
 
         if ctx is None:
@@ -267,7 +268,7 @@ class Renderer:
         self._bg_texture = None                     # stays cached
 
     def load_center_image(self, path: str) -> None:
-        self._center_texture, _ = self._image_texture(path, "RGBA")
+        self._center_texture, self._center_aspect = self._image_texture(path, "RGBA")
 
     def clear_center_image(self) -> None:
         self._center_texture = None
@@ -280,13 +281,16 @@ class Renderer:
         self._beat = beat
         self.fbo.use()
         self.ctx.clear(0.0, 0.0, 0.0, 1.0)
-        self._render_bg(lm.bg, pulse)
+        self._render_bg(lm.bg, pulse, time)
         for layer in lm.active_layers():
             st = self._state_for(layer.id)
             self._render_layer(st, layer, bars, pulse, time)
             self._composite(st, layer)
 
-    def _render_bg(self, bg: BGLayer, pulse: float) -> None:
+    def _render_bg(self, bg: BGLayer, pulse: float, time: float) -> None:
+        apply_auto_lfo(bg, time, self._beat)
+        if not bg.visible:
+            return                              # the canvas is already black
         self.fbo.use()
         self.ctx.enable(moderngl.BLEND)
         self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
@@ -301,6 +305,10 @@ class Renderer:
         self.bg_prog["u_canvas_aspect"].value = float(self.width / self.height)
         zoom = 1.0 + (pulse * bg.zoom_intensity * 0.10 if bg.zoom_reactive else 0.0)
         self.bg_prog["u_zoom"].value = float(zoom)
+        self.bg_prog["u_fit"].value = int(bg.fit)
+        self.bg_prog["u_offset"].value = (float(bg.x), float(bg.y))
+        self.bg_prog["u_scale"].value = float(bg.scale)
+        self.bg_prog["u_hue"].value = float(bg.hue)
         self.bg_vao.render(moderngl.TRIANGLE_STRIP)
 
     def _composite(self, st: LayerState, layer: Layer) -> None:
@@ -385,6 +393,10 @@ class Renderer:
             self._center_texture.use(location=1)
             self.prog["u_center_texture"].value = 1
             self.prog["u_has_center"].value = 1
+            self.prog["u_ctr_aspect"].value = float(self._center_aspect)
+            self.prog["u_ctr_fit"].value = int(layer.center_fit)
+            self.prog["u_ctr_offset"].value = (float(layer.center_x), float(layer.center_y))
+            self.prog["u_ctr_zoom"].value = float(layer.center_zoom)
         else:
             self.prog["u_has_center"].value = 0
 

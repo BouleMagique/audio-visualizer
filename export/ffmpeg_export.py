@@ -150,8 +150,7 @@ class FFmpegExporter:
         self.lm.layers = pd.make_layers()
         self.lm.selected_id = self.lm.layers[0].id
         self.fft.set_freq_layout(pd.freq or self._base_freq)
-        for k, v in pd.bg.items():
-            setattr(self.lm.bg, k, v)
+        pd.apply_bg(self.lm.bg)
         if pd.bg_path != self.bg_image_path:
             self.bg_image_path = pd.bg_path
             if pd.bg_path:

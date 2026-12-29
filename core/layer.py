@@ -8,10 +8,11 @@ Layer objects are pure configuration + identity. The per-layer mutable render
 state (audio history, PIL mode instances, FBO) lives renderer-side, keyed by
 Layer.id — see render/renderer.py:LayerState.
 """
+import copy
 import math
 import random
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from itertools import count
 
 from config.defaults import (
@@ -29,6 +30,7 @@ from config.defaults import (
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
     SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
     BAND_LO_HZ, BAND_HI_HZ, BAND_FADE, BAND_LO_HZ_LEGACY, BAND_HI_HZ_LEGACY,
+    FIT_COVER, FIT_STRETCH,
     AUTO_SPEED, AUTO_AMOUNT, CORE_MIX, CORE_WHITE, VIEW_ZOOM,
     PSY_SPEED, PSY_SAT,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
@@ -41,6 +43,7 @@ from config.defaults import (
 )
 
 MAX_VISUAL_LAYERS = 6
+BG_ID = 0                  # LayerManager.selected_id when the background is selected
 BLEND_ADDITIVE = "additive"
 BLEND_NORMAL   = "normal"
 
@@ -60,6 +63,8 @@ def migrate_layer_dict(d: dict) -> dict:
         d["band_fade"] = 0.0
     d.setdefault("band_lo_hz", BAND_LO_HZ_LEGACY)
     d.setdefault("band_hi_hz", BAND_HI_HZ_LEGACY)
+    # The centre image used to be stretched onto the circle.
+    d.setdefault("center_fit", FIT_STRETCH)
     # One set of LFO settings used to be shared by the whole layer: hand every active
     # LFO its own copy, with the amplitude turned into min / max.
     if "lfo" not in d and d.get("auto"):
@@ -189,6 +194,11 @@ class Layer:
     core_mode: int = CORE_WHITE        # stroke core: white / glow colour / custom
     core_mix: float = CORE_MIX         # core colour strength 0-1
     core_color: list = field(default_factory=lambda: [1.0, 1.0, 1.0])
+    # Framing of the centre image inside the circle (1 = circle radius)
+    center_fit: int = FIT_COVER
+    center_x: float = 0.0
+    center_y: float = 0.0
+    center_zoom: float = 1.0
     view_zoom: float = VIEW_ZOOM       # Flat Sine: zoom of the whole figure
 
     # ── Halo Peaks (mode 16) ──
@@ -285,15 +295,28 @@ class Layer:
 
 @dataclass
 class BGLayer:
-    """Background layer — image (cover) or solid black, with bass-reactive zoom.
+    """Background layer — image or solid black, with bass-reactive zoom.
 
-    Locked at the bottom of the stack, blend mode forced to normal.
+    Locked at the bottom of the stack, blend mode forced to normal. Selected in the
+    UI like a layer, through its reserved id (BG_ID).
     """
     image_path: str | None = None
+    visible: bool = True
+    fit: int = FIT_COVER
+    x: float = 0.0                      # NDC offset, same units as Layer.x / y
+    y: float = 0.0
+    scale: float = 1.0
+    hue: float = 0.0                    # 0-1 = full turn
+    lfo: dict = field(default_factory=dict)   # same as Layer.lfo
     opacity: float = 1.0
     zoom_reactive: bool = False
     zoom_intensity: float = BG_PULSE_INTENSITY
-    id: int = 0   # reserved id
+    id: int = BG_ID   # reserved id
+
+    def settings(self) -> dict:
+        """Everything a preset stores besides the image itself."""
+        return {f.name: copy.deepcopy(getattr(self, f.name)) for f in fields(self)
+                if f.name not in ("id", "image_path")}
 
 
 class LayerManager:
@@ -349,6 +372,16 @@ class LayerManager:
 
     def selected(self) -> Layer | None:
         return self.get(self._selected_id) if self._selected_id is not None else None
+
+    @property
+    def bg_selected(self) -> bool:
+        return self._selected_id == BG_ID
+
+    def movable(self):
+        """What dragging in the preview moves: the selected layer, or the background."""
+        if self.bg_selected:
+            return self.bg if self.bg.image_path else None
+        return self.selected()
 
     # ── Render order ──
     def active_layers(self) -> list[Layer]:

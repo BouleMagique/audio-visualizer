@@ -196,10 +196,10 @@ class PreviewWidget(QOpenGLWidget):
 
     # ── Mouse drag → move selected layer ─────────────────────────
     def mousePressEvent(self, event):
-        if not self._lm or self._lm.selected() is None:
+        if not self._lm or self._lm.movable() is None:
             return
         if event.button() == Qt.LeftButton:
-            layer = self._lm.selected()
+            layer = self._lm.movable()
             self._dragging = True
             self._drag_origin = (event.position().x(), event.position().y(),
                                  layer.x, layer.y)
@@ -207,7 +207,7 @@ class PreviewWidget(QOpenGLWidget):
     def mouseMoveEvent(self, event):
         if not self._dragging or not self._lm:
             return
-        layer = self._lm.selected()
+        layer = self._lm.movable()
         if layer is None:
             return
         mx0, my0, lx0, ly0 = self._drag_origin

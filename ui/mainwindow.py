@@ -28,7 +28,7 @@ from core.sequence import Sequence, SequencePlayer, Block, fmt_beats
 from ui.timeline import TimelineStrip
 from core.fft import FFTProcessor
 from core.live_input import LiveInput, list_sources, LIVE_SR
-from core.layer import Layer, LayerManager, new_lfo, MAX_VISUAL_LAYERS, BLEND_ADDITIVE, BLEND_NORMAL
+from core.layer import Layer, LayerManager, new_lfo, MAX_VISUAL_LAYERS, BG_ID, BLEND_ADDITIVE, BLEND_NORMAL
 from render.images import IMAGE_FILTER, is_readable
 from ui.lfo_popup import LfoButton, LfoPopup
 from ui.preview import PreviewWidget
@@ -51,6 +51,7 @@ from config.defaults import (
     VOID_SPEED, VOID_PULL, VOID_RAYS, VOID_ARMS,
     SYMMETRY, POLAR, POLAR_REPS, POLAR_LOG, POLAR_KICK, POLAR_ROT, BAND_GAIN_LOW, BAND_GAIN_MID, BAND_GAIN_HIGH, HUE,
     BAND_LO_HZ, BAND_HI_HZ, CORE_MIX, CORE_GLOW, CORE_CUSTOM, VIEW_ZOOM,
+    FIT_LABELS, FIT_COVER,
     PSY_SPEED, PSY_SAT,
     MYC_GROWTH, MYC_DENSITY, MYC_WARP, MYC_BRANCH, MYC_SPORE,
     JUL_ZOOM, JUL_BREATHE, JUL_GLOW, JUL_ROTATE, JUL_MORPH, JUL_INVERT,
@@ -293,7 +294,7 @@ class MainWindow(QMainWindow):
             ab = LfoButton()
             h.addWidget(ab)
             entry = {"sl": sl, "sb": sb, "btn": ab, "label": label,
-                     "field": None, "flo": 0.0, "fhi": 1.0}
+                     "field": None, "flo": 0.0, "fhi": 1.0, "bg": False}
             self._auto_rows.append(entry)
             ab.open_requested.connect(lambda e=entry: self._open_lfo(e))
             ab.toggle_requested.connect(lambda e=entry: self._toggle_lfo(e))
@@ -303,10 +304,14 @@ class MainWindow(QMainWindow):
         return sl, lbl, container
 
     # ── LFO (one per slider) ─────────────────────────────────────
-    def _lfo_on(self, e: dict, layer: Layer) -> bool:
+    def _lfo_target(self, e: dict):
+        """What the slider edits: the background, or the selected layer."""
+        return self._lm.bg if e["bg"] else self._lm.selected()
+
+    def _lfo_on(self, e: dict, layer) -> bool:
         return bool(layer.lfo.get(e["field"], {}).get("on"))
 
-    def _refresh_lfo_row(self, e: dict, layer: Layer):
+    def _refresh_lfo_row(self, e: dict, layer):
         """Green `~` and locked slider while the LFO drives the field."""
         on = self._lfo_on(e, layer)
         e["btn"].set_active(on)
@@ -314,7 +319,7 @@ class MainWindow(QMainWindow):
         e["sb"].setEnabled(not on)
 
     def _set_lfo(self, e: dict, on: bool):
-        layer = self._lm.selected()
+        layer = self._lfo_target(e)
         if layer is None or e["field"] is None:
             return
         # Settings survive switching off: the spec lives on the LAYER, in field units,
@@ -323,16 +328,17 @@ class MainWindow(QMainWindow):
         spec["on"] = on
         self._refresh_lfo_row(e, layer)
         if not on:
-            self._on_params_changed()       # back to the slider's own value
+            # back to the slider's own value
+            self._on_bg_changed() if e["bg"] else self._on_params_changed()
 
     def _toggle_lfo(self, e: dict):
-        layer = self._lm.selected()
+        layer = self._lfo_target(e)
         if layer is not None:
             self._set_lfo(e, not self._lfo_on(e, layer))
 
     def _open_lfo(self, e: dict):
         """Click on `~`: switch the LFO on if it was never set, and show its settings."""
-        layer = self._lm.selected()
+        layer = self._lfo_target(e)
         if layer is None or e["field"] is None:
             return
         if e["field"] not in layer.lfo:
@@ -342,13 +348,13 @@ class MainWindow(QMainWindow):
         pop.load(e["label"].split(" (")[0], layer.lfo[e["field"]], self._lfo_on(e, layer),
                  (e["sl"].minimum(), e["sl"].maximum()), (e["flo"], e["fhi"]))
         pop.toggled.connect(lambda on: self._set_lfo(e, on))
-        pop.apply_to_all.connect(lambda: self._lfo_apply_to_all(e["field"]))
+        pop.apply_to_all.connect(lambda: self._lfo_apply_to_all(e))
         self._lfo_popup = pop
         pop.show_beside(e["btn"])
 
-    def _lfo_apply_to_all(self, field_name: str):
-        layer = self._lm.selected()
-        src = layer.lfo.get(field_name) if layer is not None else None
+    def _lfo_apply_to_all(self, e: dict):
+        layer = self._lfo_target(e)
+        src = layer.lfo.get(e["field"]) if layer is not None else None
         if src is None:
             return
         for s in layer.lfo.values():
@@ -651,8 +657,20 @@ class MainWindow(QMainWindow):
         bg_l.addWidget(self._bg_label)
         bg_l.addLayout(bg_row)
         bg_form = QFormLayout()
+        self._combo_bg_fit = QComboBox()
+        self._combo_bg_fit.addItems(FIT_LABELS)
+        self._combo_bg_fit.currentIndexChanged.connect(self._on_bg_changed)
+        bg_form.addRow("Cadrage", self._combo_bg_fit)
+        self._row_bg_x = self._make_slider_row(
+            bg_form, "Position X (×0.01)", -200, 200, 0, self._on_bg_changed, auto=True)
+        self._row_bg_y = self._make_slider_row(
+            bg_form, "Position Y (×0.01)", -200, 200, 0, self._on_bg_changed, auto=True)
+        self._row_bg_scale = self._make_slider_row(
+            bg_form, "Zoom (×0.01)", 10, 400, 100, self._on_bg_changed, auto=True)
         self._row_bg_opacity = self._make_slider_row(
-            bg_form, "Opacité (×0.01)", 0, 100, 100, self._on_bg_changed)
+            bg_form, "Opacité (×0.01)", 0, 100, 100, self._on_bg_changed, auto=True)
+        self._row_bg_hue = self._make_slider_row(
+            bg_form, "Teinte (×0.01)", 0, 100, 0, self._on_bg_changed, auto=True)
         self._chk_bg_zoom = QCheckBox("Zoom réactif bass")
         self._chk_bg_zoom.stateChanged.connect(self._on_bg_changed)
         bg_form.addRow("", self._chk_bg_zoom)
@@ -660,6 +678,10 @@ class MainWindow(QMainWindow):
             bg_form, "Intensité (×0.01)", 1, 100, int(BG_PULSE_INTENSITY * 100),
             self._on_bg_changed)
         bg_l.addLayout(bg_form)
+        btn_bg_reset = QPushButton("Réinitialiser le cadrage")
+        btn_bg_reset.clicked.connect(self._reset_bg_framing)
+        bg_l.addWidget(btn_bg_reset)
+        self._bg_group = bg_g
         pl.addWidget(bg_g)
 
         # ── Image centre (Halo) ──
@@ -677,6 +699,21 @@ class MainWindow(QMainWindow):
         cg_row.addWidget(self._btn_ctr_clear)
         cg_l.addWidget(self._center_label)
         cg_l.addLayout(cg_row)
+        cg_form = QFormLayout()
+        self._combo_ctr_fit = QComboBox()
+        self._combo_ctr_fit.addItems(FIT_LABELS)
+        self._combo_ctr_fit.currentIndexChanged.connect(self._on_params_changed)
+        cg_form.addRow("Cadrage", self._combo_ctr_fit)
+        self._row_ctr_x = self._make_slider_row(
+            cg_form, "Position X (×0.01)", -200, 200, 0, self._on_params_changed, auto=True)
+        self._row_ctr_y = self._make_slider_row(
+            cg_form, "Position Y (×0.01)", -200, 200, 0, self._on_params_changed, auto=True)
+        self._row_ctr_zoom = self._make_slider_row(
+            cg_form, "Zoom (×0.01)", 10, 400, 100, self._on_params_changed, auto=True)
+        cg_l.addLayout(cg_form)
+        btn_ctr_reset = QPushButton("Réinitialiser le cadrage")
+        btn_ctr_reset.clicked.connect(self._reset_center_framing)
+        cg_l.addWidget(btn_ctr_reset)
         pl.addWidget(self._center_group)
 
         # ── Visuel ──
@@ -1049,6 +1086,16 @@ class MainWindow(QMainWindow):
         self._set_row_visible(self._row_flash_intensity, False)
         pl.addWidget(beats_g)
 
+        # Groups that edit a visual layer: hidden while the background is selected.
+        # The first ones show for every layer, _update_ui_for_viz picks the others.
+        self._layer_base_groups = [tg, vg, pg, beats_g]
+        self._layer_mode_groups = [
+            self._center_group, self._custom_amp_group, self._custom_freq_group,
+            self._halo_sine_group, self._peak_group, self._tunnel_group, self._nuke_group,
+            self._void_group, self._band_group, self._psy_group, self._myc_group,
+            self._jul_group, self._eye_group, self._swp_group]
+        bg_g.setVisible(False)
+
         # ── Export ──
         eg = QGroupBox("Export")
         ef = QFormLayout(eg)
@@ -1174,6 +1221,9 @@ class MainWindow(QMainWindow):
             (self._row_hs_decay,   "halo_smoothing_decay", 0.0, 0.99),
             (self._row_hs_fill,    "halo_fill_opacity", 0.0, 1.0),
             (self._row_core_mix,   "core_mix",       0.0, 1.0),
+            (self._row_ctr_x,      "center_x",      -2.0, 2.0),
+            (self._row_ctr_y,      "center_y",      -2.0, 2.0),
+            (self._row_ctr_zoom,   "center_zoom",    0.1, 4.0),
             (self._row_view_zoom,  "view_zoom",      0.25, 2.0),
             (self._row_hs_gap,     "halo_spline_gap", 0.1, 2.5),
             (self._row_tunnel_rings, "tunnel_rings", 1, 16),
@@ -1218,8 +1268,17 @@ class MainWindow(QMainWindow):
             (self._row_swp_glow,   "swp_glow",       0.0, 2.0),
             (self._row_swp_flow,   "swp_flow",       0.0, 0.2),
         ]
+        bg_table = [
+            (self._row_bg_x,       "x",             -2.0, 2.0),
+            (self._row_bg_y,       "y",             -2.0, 2.0),
+            (self._row_bg_scale,   "scale",          0.1, 4.0),
+            (self._row_bg_opacity, "opacity",        0.0, 1.0),
+            (self._row_bg_hue,     "hue",            0.0, 1.0),
+        ]
         by_sl = {id(e["sl"]): e for e in self._auto_rows}
-        for row, field_name, flo, fhi in table:
+        for row, *_ in bg_table:
+            by_sl[id(row[0])]["bg"] = True
+        for row, field_name, flo, fhi in table + bg_table:
             e = by_sl.get(id(row[0]))
             if e is not None:
                 e["field"], e["flo"], e["fhi"] = field_name, flo, fhi
@@ -1231,6 +1290,11 @@ class MainWindow(QMainWindow):
         mute = " 🔇" if layer.muted else ""
         return f"{vis} {layer.name}{solo}{mute}"
 
+    def _bg_item_label(self) -> str:
+        vis = "👁" if self._lm.bg.visible else "🚫"
+        path = self._bg_image_path
+        return f"{vis} Fond · {Path(path).name if path else 'aucune image'}"
+
     def _refresh_layer_list(self):
         self._loading = True
         self._layer_list.clear()
@@ -1239,6 +1303,10 @@ class MainWindow(QMainWindow):
             item = QListWidgetItem(self._layer_item_label(layer))
             item.setData(Qt.UserRole, layer.id)
             self._layer_list.addItem(item)
+        item = QListWidgetItem(self._bg_item_label())      # always last, not draggable
+        item.setData(Qt.UserRole, BG_ID)
+        item.setFlags(item.flags() & ~Qt.ItemIsDragEnabled)
+        self._layer_list.addItem(item)
         # Sync selection
         sel = self._lm.selected_id
         for row in range(self._layer_list.count()):
@@ -1246,6 +1314,23 @@ class MainWindow(QMainWindow):
                 self._layer_list.setCurrentRow(row)
                 break
         self._loading = False
+
+    def _refresh_bg_item_label(self):
+        for r in range(self._layer_list.count()):
+            if self._layer_list.item(r).data(Qt.UserRole) == BG_ID:
+                self._layer_list.item(r).setText(self._bg_item_label())
+
+    def _show_selected_panels(self):
+        """Layer controls or background controls, depending on the selection."""
+        on_bg = self._lm.bg_selected
+        self._bg_group.setVisible(on_bg)
+        for g in self._layer_base_groups:
+            g.setVisible(not on_bg)
+        if on_bg:
+            for g in self._layer_mode_groups:
+                g.setVisible(False)
+        self._btn_layer_solo.setEnabled(not on_bg)
+        self._btn_layer_mute.setEnabled(not on_bg)
 
     def _refresh_selected_item_label(self):
         layer = self._lm.selected()
@@ -1262,7 +1347,11 @@ class MainWindow(QMainWindow):
         if item is None:
             return
         self._lm.selected_id = item.data(Qt.UserRole)
-        self._load_layer_into_ui(self._lm.selected())
+        self._show_selected_panels()
+        if self._lm.bg_selected:
+            self._load_bg_into_ui()
+        else:
+            self._load_layer_into_ui(self._lm.selected())
 
     def _on_layers_reordered(self, *args):
         if self._loading:
@@ -1273,16 +1362,22 @@ class MainWindow(QMainWindow):
         id_to_layer = {l.id: l for l in self._lm.layers}
         self._lm.layers = [id_to_layer[i] for i in reversed(ids_top_to_bottom)
                            if i in id_to_layer]
+        if ids_top_to_bottom and ids_top_to_bottom[-1] != BG_ID:
+            QTimer.singleShot(0, self._refresh_layer_list)   # background back to the bottom
 
     def _add_layer(self):
         if len(self._lm.layers) >= MAX_VISUAL_LAYERS:
             self._status.setText(f"Maximum {MAX_VISUAL_LAYERS} calques.")
             return
         self._lm.add_layer(mode=DEFAULT_VIZ_TYPE)
+        self._show_selected_panels()
         self._refresh_layer_list()
         self._load_layer_into_ui(self._lm.selected())
 
     def _remove_selected_layer(self):
+        if self._lm.bg_selected:                # the background can only be emptied
+            self._clear_bg_image()
+            return
         layer = self._lm.selected()
         if layer is None:
             return
@@ -1293,6 +1388,10 @@ class MainWindow(QMainWindow):
             self._load_layer_into_ui(self._lm.selected())
 
     def _toggle_selected_visible(self):
+        if self._lm.bg_selected:
+            self._lm.bg.visible = not self._lm.bg.visible
+            self._refresh_bg_item_label()
+            return
         layer = self._lm.selected()
         if layer:
             layer.visible = not layer.visible
@@ -1313,6 +1412,9 @@ class MainWindow(QMainWindow):
     def _on_layer_moved(self):
         # Drag in preview updated x/y → reflect it in the position inputs. Guard with
         # _loading so the slider writeback doesn't fight the value the drag just set.
+        if self._lm.bg_selected:
+            self._load_bg_into_ui()
+            return
         layer = self._lm.selected()
         if layer is None:
             return
@@ -1338,9 +1440,7 @@ class MainWindow(QMainWindow):
             "version": self._PRESET_VERSION,
             "bg": {
                 "image_path": self._lm.bg.image_path,
-                "opacity": self._lm.bg.opacity,
-                "zoom_reactive": self._lm.bg.zoom_reactive,
-                "zoom_intensity": self._lm.bg.zoom_intensity,
+                **self._lm.bg.settings(),
             },
             "center_image_path": self._center_image_path,
             "freq": self._freq_layout(),
@@ -1379,10 +1479,8 @@ class MainWindow(QMainWindow):
         self._lm.layers = new_layers
         self._lm.selected_id = new_layers[0].id
 
-        bg = pd.bg
-        self._lm.bg.opacity = bg.get("opacity", 1.0)
-        self._lm.bg.zoom_reactive = bg.get("zoom_reactive", False)
-        self._lm.bg.zoom_intensity = bg.get("zoom_intensity", self._lm.bg.zoom_intensity)
+        self._show_selected_panels()
+        pd.apply_bg(self._lm.bg)
 
         bg_path = pd.bg_path
         if bg_path != self._bg_image_path:
@@ -1409,11 +1507,7 @@ class MainWindow(QMainWindow):
                 self._btn_ctr_clear.setEnabled(False)
                 self._each_view(lambda v: v.clear_center_image())
 
-        self._loading = True
-        self._sl(self._row_bg_opacity).setValue(int(self._lm.bg.opacity * 100))
-        self._chk_bg_zoom.setChecked(self._lm.bg.zoom_reactive)
-        self._sl(self._row_bg_zoom_int).setValue(int(self._lm.bg.zoom_intensity * 100))
-        self._loading = False
+        self._load_bg_into_ui()
 
         self._refresh_layer_list()
         self._load_layer_into_ui(self._lm.selected())
@@ -1491,7 +1585,8 @@ class MainWindow(QMainWindow):
         self._sl(self._row_band_lo_hz).setValue(int(layer.band_lo_hz))
         self._sl(self._row_band_hi_hz).setValue(int(layer.band_hi_hz))
         for _e in self._auto_rows:                 # reflect this layer's LFOs
-            self._refresh_lfo_row(_e, layer)
+            if not _e["bg"]:
+                self._refresh_lfo_row(_e, layer)
         self._chk_mirror.setChecked(layer.mirror)
 
         # halo
@@ -1506,6 +1601,10 @@ class MainWindow(QMainWindow):
         self._refresh_core_ui()
         self._sl(self._row_core_mix).setValue(round(layer.core_mix * 100))
         self._sl(self._row_view_zoom).setValue(round(layer.view_zoom * 100))
+        self._combo_ctr_fit.setCurrentIndex(layer.center_fit)
+        self._sl(self._row_ctr_x).setValue(round(layer.center_x * 100))
+        self._sl(self._row_ctr_y).setValue(round(layer.center_y * 100))
+        self._sl(self._row_ctr_zoom).setValue(round(layer.center_zoom * 100))
         self._sl(self._row_hs_gap).setValue(int(layer.halo_spline_gap * 100))
         self._sl(self._row_hs_pixel).setValue(layer.halo_pixel_size)
         self._sl(self._row_pk_cut).setValue(int(layer.peak_cut_db))
@@ -1631,6 +1730,10 @@ class MainWindow(QMainWindow):
         layer.core_color = list(self._core_color)
         layer.core_mix = self._sl(self._row_core_mix).value() / 100
         layer.view_zoom = self._sl(self._row_view_zoom).value() / 100
+        layer.center_fit = self._combo_ctr_fit.currentIndex()
+        layer.center_x = self._sl(self._row_ctr_x).value() / 100
+        layer.center_y = self._sl(self._row_ctr_y).value() / 100
+        layer.center_zoom = self._sl(self._row_ctr_zoom).value() / 100
         layer.halo_spline_gap = self._sl(self._row_hs_gap).value() / 100
         layer.halo_pixel_size = self._sl(self._row_hs_pixel).value()
         layer.peak_cut_db = float(self._sl(self._row_pk_cut).value())
@@ -1876,6 +1979,7 @@ class MainWindow(QMainWindow):
         self._bg_label.setText(Path(path).name)
         self._btn_bg_clear.setEnabled(True)
         self._each_view(lambda v: v.load_background(path))
+        self._refresh_bg_item_label()
 
     def _clear_bg_image(self):
         self._bg_image_path = None
@@ -1883,10 +1987,49 @@ class MainWindow(QMainWindow):
         self._bg_label.setText("Aucune image")
         self._btn_bg_clear.setEnabled(False)
         self._each_view(lambda v: v.clear_background())
+        self._refresh_bg_item_label()
+
+    def _load_bg_into_ui(self):
+        bg = self._lm.bg
+        self._loading = True
+        self._combo_bg_fit.setCurrentIndex(bg.fit)
+        self._sl(self._row_bg_x).setValue(round(bg.x * 100))
+        self._sl(self._row_bg_y).setValue(round(bg.y * 100))
+        self._sl(self._row_bg_scale).setValue(round(bg.scale * 100))
+        self._sl(self._row_bg_opacity).setValue(round(bg.opacity * 100))
+        self._sl(self._row_bg_hue).setValue(round(bg.hue * 100))
+        self._chk_bg_zoom.setChecked(bg.zoom_reactive)
+        self._sl(self._row_bg_zoom_int).setValue(round(bg.zoom_intensity * 100))
+        self._loading = False
+        for e in self._auto_rows:
+            if e["bg"]:
+                self._refresh_lfo_row(e, bg)
+
+    def _reset_bg_framing(self):
+        bg = self._lm.bg
+        bg.fit, bg.x, bg.y, bg.scale = FIT_COVER, 0.0, 0.0, 1.0
+        for k in ("x", "y", "scale"):
+            bg.lfo.pop(k, None)
+        self._load_bg_into_ui()
+
+    def _reset_center_framing(self):
+        layer = self._lm.selected()
+        if layer is None:
+            return
+        layer.center_fit, layer.center_x, layer.center_y = FIT_COVER, 0.0, 0.0
+        layer.center_zoom = 1.0
+        for k in ("center_x", "center_y", "center_zoom"):
+            layer.lfo.pop(k, None)
+        self._load_layer_into_ui(layer)
 
     def _on_bg_changed(self):
         if self._loading:
             return
+        self._lm.bg.fit = self._combo_bg_fit.currentIndex()
+        self._lm.bg.x = self._sl(self._row_bg_x).value() / 100
+        self._lm.bg.y = self._sl(self._row_bg_y).value() / 100
+        self._lm.bg.scale = self._sl(self._row_bg_scale).value() / 100
+        self._lm.bg.hue = self._sl(self._row_bg_hue).value() / 100
         self._lm.bg.opacity = self._sl(self._row_bg_opacity).value() / 100
         self._lm.bg.zoom_reactive = self._chk_bg_zoom.isChecked()
         self._lm.bg.zoom_intensity = self._sl(self._row_bg_zoom_int).value() / 100

@@ -257,6 +257,10 @@ SWP_TURING = 0.4   # Turing threshold (blob finesse)
 SWP_GLOW   = 1.0   # contour network glow (proto `cellGlow`)
 SWP_FLOW   = 0.05  # global flow speed
 
+# How an image fills its frame (background: the canvas; centre: the circle's square).
+FIT_COVER, FIT_CONTAIN, FIT_STRETCH, FIT_TILE = 0, 1, 2, 3
+FIT_LABELS = ["Remplir (rogne)", "Ajuster (image entière)", "Étirer", "Mosaïque"]
+
 BG_PULSE_INTENSITY = 0.5   # BG zoom depth on kick (0-1)
 FLASH_INTENSITY    = 0.5   # white flash opacity on kick (0-1)
 
