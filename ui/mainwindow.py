@@ -5,13 +5,16 @@ import json
 import dataclasses
 import numpy as np
 from pathlib import Path
+from types import SimpleNamespace
+
+import shiboken6
 
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QSlider, QFileDialog, QComboBox,
     QProgressBar, QGroupBox, QFormLayout, QSizePolicy, QSpinBox, QCheckBox,
     QColorDialog, QListWidget, QDoubleSpinBox, QListWidgetItem, QAbstractItemView, QScrollArea, QSplitter,
-    QTabWidget, QMessageBox,
+    QTabWidget, QMessageBox, QAbstractSpinBox,
 )
 from PySide6.QtCore import Qt, QThread, Signal, QObject, QTimer, QEvent, QSettings, QStandardPaths
 from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
@@ -24,6 +27,7 @@ from ui.montage import MontagePanel
 from ui.transport import TransportBar
 from core.beat_clock import CLOCK, LINK_AVAILABLE, QUANTUM, BPM_MIN, BPM_MAX
 from core.preset import PresetData, load_preset
+from core.undo import History
 from core.sequence import Sequence, SequencePlayer, Block, fmt_beats
 from ui.timeline import TimelineStrip
 from core.fft import FFTProcessor
@@ -261,6 +265,91 @@ class MainWindow(QMainWindow):
         self._refresh_layer_list()
         self._load_layer_into_ui(self._lm.selected())
 
+        self._lfo_popup: LfoPopup | None = None
+        self._history = History(self._snapshot())
+        self._undo_timer = QTimer(self)
+        self._undo_timer.timeout.connect(self._undo_poll)
+        self._undo_timer.start(300)
+        self._add_undo_shortcuts(self)
+        self._refresh_undo_buttons()
+
+    # ── Undo / redo ──────────────────────────────────────────────
+    def _snapshot(self) -> SimpleNamespace:
+        """Everything a preset holds + selection. `key` leaves out what is not an edit:
+        the selection, and the values the LFOs write into their fields every frame."""
+        def fields_of(o):
+            return {k: copy.deepcopy(v) if isinstance(v, (list, dict)) else v
+                    for k, v in vars(o).items()}
+
+        def edited(d):
+            driven = {k for k, spec in d["lfo"].items() if spec["on"]}
+            return {k: v for k, v in d.items() if k not in driven}
+        layers = [fields_of(l) for l in self._lm.layers]
+        bg = fields_of(self._lm.bg)
+        rest = (self._center_image_path, self._freq_layout(), self._user_freq,
+                self._sl(self._row_smooth).value())
+        return SimpleNamespace(layers=layers, bg=bg, rest=rest, selected=self._lm.selected_id,
+                               key=([edited(d) for d in layers], edited(bg), rest))
+
+    def _undo_poll(self):
+        busy = QGuiApplication.mouseButtons() != Qt.NoButton
+        self._history.poll(self._snapshot(), busy)
+        self._refresh_undo_buttons()
+
+    def _refresh_undo_buttons(self):
+        self._btn_undo.setEnabled(self._history.can_undo)
+        self._btn_redo.setEnabled(self._history.can_redo)
+
+    def _add_undo_shortcuts(self, w: QWidget):
+        for sb in w.findChildren(QAbstractSpinBox):
+            sb.installEventFilter(self)
+        for keys, back in (("Ctrl+Z", True), ("Ctrl+Shift+Z", False), ("Ctrl+Y", False)):
+            QShortcut(QKeySequence(keys), w, activated=lambda b=back: self._undo_step(b))
+
+    def _undo_step(self, back: bool):
+        self._history.commit(self._snapshot())      # an edit made just now counts too
+        state = self._history.step(back)
+        if state is not None:
+            self._restore(state)
+            self._history.rebase(self._snapshot())
+            self._status.setText("Annulé" if back else "Rétabli")
+        self._refresh_undo_buttons()
+
+    def _restore(self, st: SimpleNamespace):
+        pop = self._lfo_popup                       # it edits an LFO about to be replaced
+        if pop is not None and shiboken6.isValid(pop):
+            pop.close()
+        self._lfo_popup = None
+        # Same Layer objects when they still exist: their animation goes on undisturbed.
+        old = {l.id: l for l in self._lm.layers}
+        layers = []
+        for d in st.layers:
+            d = copy.deepcopy(d)
+            layer = old.pop(d["id"], None)
+            if layer is None:
+                layer = Layer(**d)
+            else:
+                for k, v in d.items():
+                    setattr(layer, k, v)
+            layers.append(layer)
+        for lid in old:
+            self._each_view(lambda v, lid=lid: v.release_layer_state(lid))
+        self._lm.layers = layers
+        self._lm.selected_id = st.selected
+        center, freq, user_freq, smooth = copy.deepcopy(st.rest)
+        for k, v in copy.deepcopy(st.bg).items():
+            if k != "image_path":
+                setattr(self._lm.bg, k, v)
+        self._show_images(st.bg["image_path"], center)
+        self._show_selected_panels()
+        self._load_bg_into_ui()
+        self._refresh_layer_list()
+        self._load_layer_into_ui(self._lm.selected())
+        self._sl(self._row_smooth).setValue(smooth)
+        freq_changed = self._show_freq_layout(freq)
+        self._user_freq = user_freq
+        self._refresh_fft(freq_changed)
+
     # ── UI builders ──────────────────────────────────────────────
     def _make_slider_row(self, layout: QFormLayout, label: str,
                          lo: int, hi: int, val: int, callback=None,
@@ -349,6 +438,7 @@ class MainWindow(QMainWindow):
                  (e["sl"].minimum(), e["sl"].maximum()), (e["flo"], e["fhi"]))
         pop.toggled.connect(lambda on: self._set_lfo(e, on))
         pop.apply_to_all.connect(lambda: self._lfo_apply_to_all(e))
+        self._add_undo_shortcuts(pop)       # a popup keeps the keyboard to itself
         self._lfo_popup = pop
         pop.show_beside(e["btn"])
 
@@ -393,6 +483,12 @@ class MainWindow(QMainWindow):
         sc = getattr(self, "_panel_scroll", None)
         if sc is not None and obj is sc.widget() and ev.type() == QEvent.LayoutRequest:
             self._fit_panel_width()
+        # Number fields would keep Ctrl+Z / Ctrl+Y for their own text.
+        if ev.type() == QEvent.ShortcutOverride and isinstance(obj, QAbstractSpinBox) \
+                and (ev.matches(QKeySequence.Undo) or ev.matches(QKeySequence.Redo)
+                     or (ev.modifiers() == Qt.ControlModifier and ev.key() == Qt.Key_Y)):
+            ev.ignore()
+            return True
         return super().eventFilter(obj, ev)
 
     def _set_row_visible(self, row: tuple, visible: bool):
@@ -613,6 +709,13 @@ class MainWindow(QMainWindow):
         btn_preset_load.clicked.connect(self._load_preset)
         prow.addWidget(btn_preset_save)
         prow.addWidget(btn_preset_load)
+        self._btn_undo, self._btn_redo = QPushButton("↶"), QPushButton("↷")
+        for b, tip, back in ((self._btn_undo, "Annuler (Ctrl+Z)", True),
+                             (self._btn_redo, "Rétablir (Ctrl+Maj+Z ou Ctrl+Y)", False)):
+            b.setFixedWidth(34)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, b=back: self._undo_step(b))
+            prow.addWidget(b)
         pl.addWidget(prg)
 
         # ── Transform du calque ──
@@ -1368,12 +1471,14 @@ class MainWindow(QMainWindow):
         item = self._layer_list.item(row)
         if item is None:
             return
+        self._history.commit(self._snapshot())
         self._lm.selected_id = item.data(Qt.UserRole)
         self._show_selected_panels()
         if self._lm.bg_selected:
             self._load_bg_into_ui()
         else:
             self._load_layer_into_ui(self._lm.selected())
+        self._history.rebase(self._snapshot())      # selecting is not a step
 
     def _on_layers_reordered(self, *args):
         if self._loading:
@@ -1491,10 +1596,12 @@ class MainWindow(QMainWindow):
         self._apply_preset_data(pd)
         self._status.setText(f"Preset chargé :\n{path}")
 
-    def _apply_preset_data(self, pd: PresetData):
+    def _apply_preset_data(self, pd: PresetData, auto: bool = False):
         """Replace the layer stack + global images with a (pre-parsed) preset.
         Used by « Charger… » and by the timeline on the downbeat, so it avoids disk
-        work when it can: images already loaded are not reloaded."""
+        work when it can: images already loaded are not reloaded.
+        `auto`: put there by the sequence / montage, not by the user (no undo step)."""
+        self._history.commit(self._snapshot())
         new_layers = pd.make_layers()
         for l in self._lm.layers:                 # free old GL state
             self._each_view(lambda v, lid=l.id: v.release_layer_state(lid))
@@ -1504,7 +1611,24 @@ class MainWindow(QMainWindow):
         self._show_selected_panels()
         pd.apply_bg(self._lm.bg)
 
-        bg_path = pd.bg_path
+        self._show_images(pd.bg_path, pd.center_path)
+        self._load_bg_into_ui()
+
+        self._refresh_layer_list()
+        self._load_layer_into_ui(self._lm.selected())
+        freq_changed = self._show_freq_layout(pd.freq or self._user_freq or self._freq_layout())
+        self._refresh_fft(freq_changed)
+        if auto:
+            self._history.replace_auto(self._snapshot())
+
+    def _refresh_fft(self, freq_changed: bool):
+        current = self._live_fft or self._fft       # 256 ↔ 512 analysis bands
+        if current is not None and (freq_changed
+                                    or current.num_bars != self._analysis_bars()):
+            self._rebuild_fft()
+
+    def _show_images(self, bg_path: str | None, ctr: str | None):
+        """Background and centre images; the ones already shown are not reloaded."""
         if bg_path != self._bg_image_path:
             self._lm.bg.image_path = bg_path
             self._bg_image_path = bg_path
@@ -1517,7 +1641,6 @@ class MainWindow(QMainWindow):
                 self._btn_bg_clear.setEnabled(False)
                 self._each_view(lambda v: v.clear_background())
 
-        ctr = pd.center_path
         if ctr != self._center_image_path:
             self._center_image_path = ctr
             if ctr:
@@ -1528,16 +1651,6 @@ class MainWindow(QMainWindow):
                 self._center_label.setText("Aucune image")
                 self._btn_ctr_clear.setEnabled(False)
                 self._each_view(lambda v: v.clear_center_image())
-
-        self._load_bg_into_ui()
-
-        self._refresh_layer_list()
-        self._load_layer_into_ui(self._lm.selected())
-        freq_changed = self._show_freq_layout(pd.freq or self._user_freq or self._freq_layout())
-        current = self._live_fft or self._fft       # 256 ↔ 512 analysis bands
-        if current is not None and (freq_changed
-                                    or current.num_bars != self._analysis_bars()):
-            self._rebuild_fft()
 
     def _freq_layout(self) -> dict:
         return {"use_cqt": self._use_cqt(),
@@ -1571,8 +1684,8 @@ class MainWindow(QMainWindow):
         # transform
         self._sl(self._row_pos_x).setValue(int(round(layer.x * 100)))
         self._sl(self._row_pos_y).setValue(int(round(layer.y * 100)))
-        self._sl(self._row_scale).setValue(int(layer.scale * 100))
-        self._sl(self._row_opacity).setValue(int(layer.opacity * 100))
+        self._sl(self._row_scale).setValue(round(layer.scale * 100))
+        self._sl(self._row_opacity).setValue(round(layer.opacity * 100))
         self._combo_blend.setCurrentIndex(0 if layer.blend_mode == BLEND_ADDITIVE else 1)
         self._chk_transparent.setChecked(layer.transparent)
 
@@ -1590,20 +1703,20 @@ class MainWindow(QMainWindow):
 
         # generic
         self._sl(self._row_bars).setValue(layer.num_bars)
-        self._sl(self._row_height).setValue(int(layer.max_bar_height * 100))
-        self._sl(self._row_pulse).setValue(int(layer.pulse_intensity * 100))
-        self._sl(self._row_sensitivity).setValue(int(layer.sensitivity * 100))
-        self._sl(self._row_rotation).setValue(int(math.degrees(layer.rotation)))
+        self._sl(self._row_height).setValue(round(layer.max_bar_height * 100))
+        self._sl(self._row_pulse).setValue(round(layer.pulse_intensity * 100))
+        self._sl(self._row_sensitivity).setValue(round(layer.sensitivity * 100))
+        self._sl(self._row_rotation).setValue(round(math.degrees(layer.rotation)))
         self._sl(self._row_symmetry).setValue(layer.symmetry)
-        self._sl(self._row_polar).setValue(int(layer.polar * 100))
+        self._sl(self._row_polar).setValue(round(layer.polar * 100))
         self._sl(self._row_polar_reps).setValue(layer.polar_reps)
         self._chk_polar_log.setChecked(layer.polar_log)
-        self._sl(self._row_polar_kick).setValue(int(layer.polar_kick * 100))
+        self._sl(self._row_polar_kick).setValue(round(layer.polar_kick * 100))
         self._sl(self._row_polar_rot).setValue(int(round(layer.polar_rot * 360)))
-        self._sl(self._row_hue).setValue(int(layer.hue * 100))
-        self._sl(self._row_band_low).setValue(int(layer.band_gain_low * 100))
-        self._sl(self._row_band_mid).setValue(int(layer.band_gain_mid * 100))
-        self._sl(self._row_band_high).setValue(int(layer.band_gain_high * 100))
+        self._sl(self._row_hue).setValue(round(layer.hue * 100))
+        self._sl(self._row_band_low).setValue(round(layer.band_gain_low * 100))
+        self._sl(self._row_band_mid).setValue(round(layer.band_gain_mid * 100))
+        self._sl(self._row_band_high).setValue(round(layer.band_gain_high * 100))
         self._sl(self._row_band_lo_hz).setValue(int(layer.band_lo_hz))
         self._sl(self._row_band_hi_hz).setValue(int(layer.band_hi_hz))
         for _e in self._auto_rows:                 # reflect this layer's LFOs
@@ -1612,12 +1725,12 @@ class MainWindow(QMainWindow):
         self._chk_mirror.setChecked(layer.mirror)
 
         # halo
-        self._sl(self._row_hs_r_base).setValue(int(layer.halo_r_base * 100))
-        self._sl(self._row_hs_amplitude).setValue(int(layer.halo_amplitude * 100))
+        self._sl(self._row_hs_r_base).setValue(round(layer.halo_r_base * 100))
+        self._sl(self._row_hs_amplitude).setValue(round(layer.halo_amplitude * 100))
         self._sl(self._row_hs_points).setValue(layer.halo_n_points)
         self._sl(self._row_hs_glow).setValue(layer.halo_glow_layers)
-        self._sl(self._row_hs_decay).setValue(int(layer.halo_smoothing_decay * 100))
-        self._sl(self._row_hs_fill).setValue(int(layer.halo_fill_opacity * 100))
+        self._sl(self._row_hs_decay).setValue(round(layer.halo_smoothing_decay * 100))
+        self._sl(self._row_hs_fill).setValue(round(layer.halo_fill_opacity * 100))
         self._core_color = list(layer.core_color)
         self._combo_core.setCurrentIndex(layer.core_mode)
         self._refresh_core_ui()
@@ -1630,85 +1743,85 @@ class MainWindow(QMainWindow):
         self._sl(self._row_ctr_x).setValue(round(layer.center_x * 100))
         self._sl(self._row_ctr_y).setValue(round(layer.center_y * 100))
         self._sl(self._row_ctr_zoom).setValue(round(layer.center_zoom * 100))
-        self._sl(self._row_hs_gap).setValue(int(layer.halo_spline_gap * 100))
+        self._sl(self._row_hs_gap).setValue(round(layer.halo_spline_gap * 100))
         self._sl(self._row_hs_pixel).setValue(layer.halo_pixel_size)
         self._sl(self._row_pk_cut).setValue(int(layer.peak_cut_db))
         self._sl(self._row_pk_max).setValue(layer.peak_max)
-        self._sl(self._row_pk_width).setValue(int(layer.peak_width * 1000))
-        self._sl(self._row_pk_release).setValue(int(layer.peak_release * 1000))
+        self._sl(self._row_pk_width).setValue(round(layer.peak_width * 1000))
+        self._sl(self._row_pk_release).setValue(round(layer.peak_release * 1000))
         self._sl(self._row_pk_fmin).setValue(layer.peak_freq_min)
         self._sl(self._row_pk_fmax).setValue(layer.peak_freq_max)
         self._chk_pk_mirror.setChecked(layer.peak_mirror)
-        self._sl(self._row_pk_glide).setValue(int(layer.peak_glide * 1000))
+        self._sl(self._row_pk_glide).setValue(round(layer.peak_glide * 1000))
         self._sl(self._row_pk_tilt).setValue(int(layer.peak_tilt))
-        self._sl(self._row_pk_hold).setValue(int(layer.peak_hold * 1000))
-        self._sl(self._row_pk_merge).setValue(int(layer.peak_merge * 10))
+        self._sl(self._row_pk_hold).setValue(round(layer.peak_hold * 1000))
+        self._sl(self._row_pk_merge).setValue(round(layer.peak_merge * 10))
 
         # tunnel
         self._combo_tunnel_sides.setCurrentText(str(layer.tunnel_sides))
         self._combo_tunnel_kick_mode.setCurrentIndex(layer.tunnel_kick_mode)
         self._sl(self._row_tunnel_kick_freq_lo).setValue(layer.tunnel_kick_freq_lo)
         self._sl(self._row_tunnel_kick_freq_hi).setValue(layer.tunnel_kick_freq_hi)
-        self._sl(self._row_tunnel_kick_threshold).setValue(int(layer.tunnel_kick_threshold * 100))
+        self._sl(self._row_tunnel_kick_threshold).setValue(round(layer.tunnel_kick_threshold * 100))
         self._sl(self._row_tunnel_kick_cooldown).setValue(layer.tunnel_kick_cooldown)
         self._sl(self._row_tunnel_rings).setValue(layer.tunnel_rings)
-        self._sl(self._row_tunnel_speed).setValue(int(layer.tunnel_speed * 100))
-        self._sl(self._row_tunnel_kick_zoom).setValue(int(layer.tunnel_kick_zoom * 100))
-        self._sl(self._row_tunnel_chroma).setValue(int(layer.tunnel_chroma * 100))
-        self._sl(self._row_tunnel_kick_sens).setValue(int(layer.tunnel_kick_sensitivity * 100))
-        self._sl(self._row_tunnel_bass_speed).setValue(int(layer.tunnel_bass_speed * 100))
+        self._sl(self._row_tunnel_speed).setValue(round(layer.tunnel_speed * 100))
+        self._sl(self._row_tunnel_kick_zoom).setValue(round(layer.tunnel_kick_zoom * 100))
+        self._sl(self._row_tunnel_chroma).setValue(round(layer.tunnel_chroma * 100))
+        self._sl(self._row_tunnel_kick_sens).setValue(round(layer.tunnel_kick_sensitivity * 100))
+        self._sl(self._row_tunnel_bass_speed).setValue(round(layer.tunnel_bass_speed * 100))
 
         # nuclear shockwave
         self._sl(self._row_nuke_thresh).setValue(int(round(layer.nuke_kick_threshold * 1000)))
-        self._sl(self._row_nuke_speed).setValue(int(layer.nuke_speed * 100))
-        self._sl(self._row_nuke_life).setValue(int(layer.nuke_life * 10))
-        self._sl(self._row_nuke_width).setValue(int(layer.nuke_width * 100))
-        self._sl(self._row_nuke_flash).setValue(int(layer.nuke_flash * 100))
-        self._sl(self._row_nuke_bg).setValue(int(layer.nuke_bg * 100))
+        self._sl(self._row_nuke_speed).setValue(round(layer.nuke_speed * 100))
+        self._sl(self._row_nuke_life).setValue(round(layer.nuke_life * 10))
+        self._sl(self._row_nuke_width).setValue(round(layer.nuke_width * 100))
+        self._sl(self._row_nuke_flash).setValue(round(layer.nuke_flash * 100))
+        self._sl(self._row_nuke_bg).setValue(round(layer.nuke_bg * 100))
 
         # void pull
-        self._sl(self._row_void_speed).setValue(int(layer.void_speed * 100))
-        self._sl(self._row_void_pull).setValue(int(layer.void_pull * 100))
-        self._sl(self._row_void_rays).setValue(int(layer.void_rays * 100))
+        self._sl(self._row_void_speed).setValue(round(layer.void_speed * 100))
+        self._sl(self._row_void_pull).setValue(round(layer.void_pull * 100))
+        self._sl(self._row_void_rays).setValue(round(layer.void_rays * 100))
         self._sl(self._row_void_arms).setValue(layer.void_arms)
 
         # psy global + per-mode
-        self._sl(self._row_psy_speed).setValue(int(layer.psy_speed * 100))
-        self._sl(self._row_psy_sat).setValue(int(layer.psy_sat * 100))
-        self._sl(self._row_myc_growth).setValue(int(layer.myc_growth * 100))
-        self._sl(self._row_myc_density).setValue(int(layer.myc_density * 100))
-        self._sl(self._row_myc_warp).setValue(int(layer.myc_warp * 100))
+        self._sl(self._row_psy_speed).setValue(round(layer.psy_speed * 100))
+        self._sl(self._row_psy_sat).setValue(round(layer.psy_sat * 100))
+        self._sl(self._row_myc_growth).setValue(round(layer.myc_growth * 100))
+        self._sl(self._row_myc_density).setValue(round(layer.myc_density * 100))
+        self._sl(self._row_myc_warp).setValue(round(layer.myc_warp * 100))
         self._sl(self._row_myc_branch).setValue(int(round(layer.myc_branch * 1000)))
-        self._sl(self._row_myc_spore).setValue(int(layer.myc_spore * 100))
-        self._sl(self._row_jul_zoom).setValue(int(layer.jul_zoom * 100))
-        self._sl(self._row_jul_breathe).setValue(int(layer.jul_breathe * 100))
-        self._sl(self._row_jul_glow).setValue(int(layer.jul_glow * 100))
+        self._sl(self._row_myc_spore).setValue(round(layer.myc_spore * 100))
+        self._sl(self._row_jul_zoom).setValue(round(layer.jul_zoom * 100))
+        self._sl(self._row_jul_breathe).setValue(round(layer.jul_breathe * 100))
+        self._sl(self._row_jul_glow).setValue(round(layer.jul_glow * 100))
         self._sl(self._row_jul_rotate).setValue(int(round(layer.jul_rotate * 1000)))
         self._sl(self._row_jul_morph).setValue(int(round(layer.jul_morph * 1000)))
         self._chk_jul_invert.setChecked(bool(layer.jul_invert))
-        self._sl(self._row_eye_pupil).setValue(int(layer.eye_pupil * 100))
-        self._sl(self._row_eye_iris).setValue(int(layer.eye_iris * 100))
+        self._sl(self._row_eye_pupil).setValue(round(layer.eye_pupil * 100))
+        self._sl(self._row_eye_iris).setValue(round(layer.eye_iris * 100))
         self._sl(self._row_eye_crypts).setValue(int(layer.eye_crypts))
-        self._sl(self._row_eye_undul).setValue(int(layer.eye_undul * 100))
-        self._sl(self._row_eye_warp).setValue(int(layer.eye_warp * 100))
-        self._sl(self._row_eye_slit).setValue(int(layer.eye_slit * 100))
-        self._sl(self._row_eye_scan_speed).setValue(int(layer.eye_scan_speed * 100))
-        self._sl(self._row_eye_scan_amp).setValue(int(layer.eye_scan_amp * 100))
-        self._sl(self._row_eye_dilate).setValue(int(layer.eye_dilate * 100))
-        self._sl(self._row_eye_blink).setValue(int(layer.eye_blink * 100))
+        self._sl(self._row_eye_undul).setValue(round(layer.eye_undul * 100))
+        self._sl(self._row_eye_warp).setValue(round(layer.eye_warp * 100))
+        self._sl(self._row_eye_slit).setValue(round(layer.eye_slit * 100))
+        self._sl(self._row_eye_scan_speed).setValue(round(layer.eye_scan_speed * 100))
+        self._sl(self._row_eye_scan_amp).setValue(round(layer.eye_scan_amp * 100))
+        self._sl(self._row_eye_dilate).setValue(round(layer.eye_dilate * 100))
+        self._sl(self._row_eye_blink).setValue(round(layer.eye_blink * 100))
         self._chk_eye_veins.setChecked(bool(layer.eye_fx_veins))
         self._chk_eye_noise.setChecked(bool(layer.eye_fx_noise))
         self._chk_eye_eyes.setChecked(bool(layer.eye_fx_eyes))
         self._chk_eye_holo.setChecked(bool(layer.eye_fx_holo))
         self._sl(self._row_swp_scale).setValue(int(round(layer.swp_scale * 10)))
-        self._sl(self._row_swp_mutate).setValue(int(layer.swp_mutate * 100))
-        self._sl(self._row_swp_turing).setValue(int(layer.swp_turing * 100))
-        self._sl(self._row_swp_glow).setValue(int(layer.swp_glow * 100))
+        self._sl(self._row_swp_mutate).setValue(round(layer.swp_mutate * 100))
+        self._sl(self._row_swp_turing).setValue(round(layer.swp_turing * 100))
+        self._sl(self._row_swp_glow).setValue(round(layer.swp_glow * 100))
         self._sl(self._row_swp_flow).setValue(int(round(layer.swp_flow * 1000)))
 
         # flash
         self._chk_flash.setChecked(layer.flash)
-        self._sl(self._row_flash_intensity).setValue(int(layer.flash_intensity * 100))
+        self._sl(self._row_flash_intensity).setValue(round(layer.flash_intensity * 100))
 
         self._loading = False
         self._update_ui_for_viz(layer.mode)
@@ -2584,7 +2697,7 @@ class MainWindow(QMainWindow):
         if clip is not None and clip is not self._montage_current:
             pd = self._seq_preset(clip.preset)
             if pd is not None:
-                self._apply_preset_data(pd)
+                self._apply_preset_data(pd, auto=True)
         if clip is not None:
             self._montage_current = clip
         self._update_montage_label()
@@ -2814,7 +2927,7 @@ class MainWindow(QMainWindow):
         if pos is not None and pos.index != self._seq_current:
             pd = self._seq_preset(self._seq.blocks[pos.index].preset)
             if pd is not None:
-                self._apply_preset_data(pd)
+                self._apply_preset_data(pd, auto=True)
             self._seq_current = pos.index
         self._timeline.set_position(pos, self._seq_player.pending_index)
         self._seq_update_label(pos)
@@ -2909,6 +3022,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._tempo_timer.stop()
+        self._undo_timer.stop()
         self._seq_timer.stop()
         CLOCK.close()
         if self._output is not None:
