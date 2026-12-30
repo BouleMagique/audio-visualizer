@@ -1,5 +1,6 @@
 import math
 import random
+import re
 import moderngl
 import numpy as np
 from collections import deque
@@ -10,6 +11,9 @@ from config.defaults import (
     CIRCLE_RADIUS_RATIO, BAR_WIDTH, PALETTES, SENSITIVITY,
     FREQ_MIN, FREQ_MAX, CORE_WHITE, CORE_CUSTOM, HIST_DT, HIST_ROWS,
 )
+from config.beat_modes import BEAT_MODES, SRC_KICK, SRC_NONE
+from core.react import AudioReact, BeatPhase
+from core.voyage import Voyage, load_paths
 from core.layer import Layer, BGLayer, LayerManager, BLEND_ADDITIVE, apply_auto_lfo
 from render.modes import HaloSineMode, FlatSineMode
 from core.fft import SPEC_FREQS
@@ -29,7 +33,9 @@ _SPLINE_MAX   = 256   # max control points for modes 6/9 (UI caps halo_n_points 
 
 
 def _load_shader(name: str) -> str:
-    return (SHADER_DIR / name).read_text()
+    """Shader source, `#include "file"` lines expanded."""
+    text = (SHADER_DIR / name).read_text(encoding="utf-8")
+    return re.sub(r'^#include "(.+)"$', lambda m: _load_shader(m[1]), text, flags=re.M)
 
 
 def _band_gain_curve(freqs: np.ndarray, layer: Layer) -> np.ndarray:
@@ -111,6 +117,12 @@ class LayerState:
         self.eye_double_queued = False
 
         self.delay: DelayHistory | None = None      # created on first use
+
+        # Tempo-driven modes (17+)
+        self.react = AudioReact()
+        self.phase = BeatPhase()
+        self.voyage = Voyage()
+
         self.bass_smooth2 = np.zeros(_BASS_HIST_W, dtype=np.float32)
         self.bass_history  = np.zeros((_BASS_HIST_N, _BASS_HIST_W), dtype=np.float32)
         self.bass_history2 = np.zeros((_BASS_HIST_N, _BASS_HIST_W), dtype=np.float32)
@@ -143,6 +155,8 @@ class LayerState:
 
     def resize(self, width: int, height: int) -> None:
         if self.fbo:
+            if self.fbo.size == (width, height):
+                return
             self.fbo.color_attachments[0].release()
             self.fbo.release()
         self.fbo = self.ctx.framebuffer(
@@ -191,6 +205,15 @@ class Renderer:
             vertex_shader=_load_shader("radial.vert"),
             fragment_shader=_load_shader("radial.frag"),
         )
+        self.beat_progs = {
+            mode: self.ctx.program(vertex_shader=_load_shader("radial.vert"),
+                                   fragment_shader=_load_shader(m.shader))
+            for mode, m in BEAT_MODES.items()}
+        paths = load_paths()
+        self.path_tex = self.ctx.texture((paths.shape[1], paths.shape[0]), 2, paths.tobytes(), dtype="f4")
+        self.path_tex.repeat_x = True
+        self.path_tex.repeat_y = False
+        self.voyage_paths = paths
         self.composite_prog = self.ctx.program(
             vertex_shader=_load_shader("composite.vert"),
             fragment_shader=_load_shader("composite.frag"),
@@ -228,6 +251,8 @@ class Renderer:
         ], dtype="f4")
         self.vbo = self.ctx.buffer(vertices)
         self.vao           = self.ctx.simple_vertex_array(self.prog, self.vbo, "in_position")
+        self.beat_vaos = {mode: self.ctx.simple_vertex_array(p, self.vbo, "in_position")
+                          for mode, p in self.beat_progs.items()}
         self.composite_vao = self.ctx.simple_vertex_array(self.composite_prog, self.vbo, "in_position")
         self.bg_vao        = self.ctx.simple_vertex_array(self.bg_prog, self.vbo, "in_position")
 
@@ -377,6 +402,11 @@ class Renderer:
             bars = np.zeros_like(bars)
             pulse = 0.0
             spec_db = None
+
+        if layer.mode in BEAT_MODES:
+            self._render_beat_mode(st, layer, spec_db, pulse, time)
+            return
+        st.resize(self.width, self.height)      # a beat mode may have left it smaller
 
         palette = layer.palette if layer.palette else _DEFAULT_PALETTE
         viz_type = layer.mode
@@ -556,6 +586,69 @@ class Renderer:
         self._update_delay(st, layer, bar_data, time)
 
         self.vao.render(moderngl.TRIANGLE_STRIP)
+
+    def _render_beat_mode(self, st: LayerState, layer: Layer, spec_db, pulse: float,
+                          time: float) -> None:
+        """Modes 17+: their own shader, moved by the tempo and by the sound sources
+        chosen for each effect (config.beat_modes)."""
+        mode = BEAT_MODES[layer.mode]
+        prog = self.beat_progs[layer.mode]
+        beat = getattr(self, "_beat", None)
+        if beat is None:
+            beat = time * 2.0                   # no clock: 120 BPM
+        phase = st.phase.update(time, beat, float(layer.beat_speed))
+        levels = st.react.update(
+            time, spec_db, beat, layer.band_lo_hz, layer.band_hi_hz,
+            (layer.band_gain_low, layer.band_gain_mid, layer.band_gain_high),
+            layer.react_release / 1000.0)
+        levels[SRC_NONE] = 0.0
+
+        def put(name, value):
+            if name in prog:                    # the compiler drops unused uniforms
+                prog[name].value = value
+
+        # Heavy pictures are drawn smaller; compositing stretches the texture back.
+        scale = next((getattr(layer, p.field) for p in mode.params if p.field.endswith("_res")), 1.0)
+        st.resize(max(16, round(self.width * scale)), max(16, round(self.height * scale)))
+
+        for p in mode.params:
+            put("u_" + p.field, getattr(layer, p.field))
+        for r in mode.reacts:
+            put("u_" + r.field, float(levels[getattr(layer, r.field + "_src")]
+                                      * getattr(layer, r.field + "_amt") * layer.sensitivity))
+        own = layer.palette_name == "Défaut" or not layer.palette
+        put("u_pal", [tuple(c) for c in (mode.palette if own else layer.palette)])
+        put("u_own_pal", int(own))
+        if "u_path" in prog:                    # Voyage fractal: the camera
+            v = st.voyage
+            v.update(phase, layer.voy_speed, layer.voy_morph_speed)
+            put("u_m", v.constants(layer.voy_morph + float(
+                levels[layer.voy_r_morph_src] * layer.voy_r_morph_amt * layer.sensitivity)))
+            cam = v.camera(self.voyage_paths[layer.voy_world], layer.voy_speed, layer.voy_jolt, layer.voy_look)
+            for name, value in zip(("u_ro", "u_right", "u_up", "u_front"), cam):
+                put(name, tuple(value))
+            self.path_tex.use(location=7)
+            put("u_path", 7)
+        put("u_beat", float(phase % 64.0))
+        put("u_time", float(time))
+        put("u_kick_accum", float(min(levels[SRC_KICK], 1.0)))
+        put("u_aspect", float(self.width / self.height))
+        put("u_res_y", float(st.fbo.size[1]))
+        put("u_rotation", float(layer.rotation))
+        put("u_hue", float(layer.hue))
+        put("u_symmetry", int(layer.symmetry))
+        put("u_polar", float(layer.polar))
+        put("u_polar_reps", int(layer.polar_reps))
+        put("u_polar_log", int(layer.polar_log))
+        put("u_polar_kick", float(layer.polar_kick))
+        put("u_polar_angle", float(layer.polar_rot))
+        put("u_transparent", int(layer.transparent))
+        put("u_flash", float(np.clip(pulse * layer.pulse_intensity * layer.flash_intensity, 0.0, 0.92))
+            if layer.flash else 0.0)
+
+        st.fbo.use()
+        self.ctx.disable(moderngl.BLEND)
+        self.beat_vaos[layer.mode].render(moderngl.TRIANGLE_STRIP)
 
     def _update_delay(self, st: LayerState, layer: Layer, bar_data: np.ndarray,
                       time: float) -> None:
@@ -980,6 +1073,8 @@ class Renderer:
         if self.fbo:
             self.fbo.color_attachments[0].release()
             self.fbo.release()
+        for x in (*self.beat_vaos.values(), *self.beat_progs.values(), self.path_tex):
+            x.release()
         self.prog.release()
         self.composite_prog.release()
         self.bg_prog.release()

@@ -93,6 +93,9 @@ VIZ_TYPES = {
     "Alien Eye": 14,
     "Swamp": 15,
     "Halo Peaks": 16,
+    "Encre liquide": 17,        # 17+ : config/beat_modes.py
+    "Fractale 3D": 18,
+    "Voyage fractal": 19,
 }
 
 # Modes proposés dans le sélecteur, dans l'ordre d'affichage.
@@ -111,6 +114,9 @@ VIZ_TYPES_VISIBLE = (
     "Julia Morph",
     "Alien Eye",
     "Swamp",
+    "Encre liquide",
+    "Fractale 3D",
+    "Voyage fractal",
 )
 
 DEFAULT_VIZ_TYPE = VIZ_TYPES[VIZ_TYPES_VISIBLE[0]]

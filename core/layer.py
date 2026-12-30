@@ -12,9 +12,10 @@ import copy
 import math
 import random
 import zlib
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, make_dataclass
 from itertools import count
 
+from config.beat_modes import layer_fields
 from config.defaults import (
     NUM_BARS, MAX_BAR_HEIGHT, PULSE_INTENSITY, SENSITIVITY, PALETTES,
     HALO_SINE_R_BASE, HALO_SINE_AMPLITUDE, HALO_SINE_N_POINTS,
@@ -136,8 +137,12 @@ def apply_auto_lfo(layer, t: float, beat: float | None = None) -> None:
         setattr(layer, name, int(round(v)) if is_int else v)
 
 
+# Settings of the tempo-driven modes (17+), one field per slider of config.beat_modes
+BeatFields = make_dataclass("BeatFields", layer_fields())
+
+
 @dataclass
-class Layer:
+class Layer(BeatFields):
     """A single visual layer — an instance of a viz mode with its own transform."""
     mode: int = DEFAULT_VIZ_TYPE        # viz_type
     name: str = "Layer"

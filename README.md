@@ -70,6 +70,9 @@ python main.py
 | Sine Plat | Horizontal mirrored waveform, with a view zoom that also shows what symmetry pushes off-screen |
 | Nuclear Shockwave | Concentric kick-triggered shockwaves |
 | Void Pull | Spiral with gravity-pull on kick |
+| **Encre liquide** | Swirling glossy ink, the current turns on every bar |
+| **Fractale 3D** | Flight through a morphing lattice of spheres |
+| **Voyage fractal** | Endless flight through five fractal worlds; "Morph C" twists the formulas (0 to 200, LFO-ready) |
 
 ## Live mode (projection / VJ)
 
@@ -89,6 +92,7 @@ python main.py
 - Canvas format: Auto (fills the screen), 16:9 or 4:3 — applies to preview, output window and export
 - Background image with bass-reactive zoom pulse
 - Center image overlay with glow ring and pulse
+- Tempo-driven modes (Encre, Fractale, Voyage): speed in multiples of the BPM, and a sound source per effect (tempo, kick, bass, mids, highs, volume)
 - White flash on kick / bass hits, 4 kick-detection modes
 - Export to MP4 via FFmpeg — 720p / 1080p / 4K (16:9 or 4:3), 30 or 60 fps, H.264 + AAC 320k
 

@@ -37,6 +37,7 @@ from render.images import IMAGE_FILTER, is_readable
 from ui.lfo_popup import LfoButton, LfoPopup
 from ui.preview import PreviewWidget
 from ui.output_window import OutputWindow
+from config.beat_modes import BEAT_MODES, COMMON as BEAT_COMMON, SOURCES, SPEEDS, params as beat_params
 from config.defaults import (
     NUM_BARS, MAX_BAR_HEIGHT, SMOOTHING_DECAY, PULSE_INTENSITY,
     SENSITIVITY, FPS, RESOLUTIONS, FORMATS, export_size, FFT_SIZE, PALETTES, VIZ_TYPES,
@@ -71,7 +72,7 @@ FFT_ANALYSIS_BARS_MAX = 512   # raised to this only while a layer asks for > 256
 LIVE_FFT_SIZES = {"Réactif · 1024": 1024, "Équilibré · 2048": 2048, "Précis · 4096": 4096}
 
 _RADIAL_MODES     = {0, 4, 5, 6, 7, 16}
-_ROTATION_MODES   = {0, 4, 5, 6, 7, 9, 16}
+_ROTATION_MODES   = {0, 4, 5, 6, 7, 9, 16} | set(BEAT_MODES)
 _BAR_MODES        = {0, 1, 2, 4, 5, 7}
 _HEIGHT_MODES     = {0, 1, 2, 4, 5, 7}
 _HALO_MODES       = {4, 5, 6, 7, 8, 16}
@@ -1194,6 +1195,8 @@ class MainWindow(QMainWindow):
             sw_f, "Flux (×0.001)", 0, 200, int(SWP_FLOW * 1000), self._on_params_changed, auto=True)
         pl.addWidget(self._swp_group)
 
+        self._build_beat_groups(pl)
+
         # ── Effets beats (par calque) ──
         beats_g = QGroupBox("Effets beats")
         beats_f = QFormLayout(beats_g)
@@ -1216,7 +1219,8 @@ class MainWindow(QMainWindow):
             self._delay_group,
             self._halo_sine_group, self._peak_group, self._tunnel_group, self._nuke_group,
             self._void_group, self._band_group, self._psy_group, self._myc_group,
-            self._jul_group, self._eye_group, self._swp_group]
+            self._jul_group, self._eye_group, self._swp_group,
+            self._beat_group, *self._beat_groups.values()]
         bg_g.setVisible(False)
 
         # ── Export ──
@@ -1314,6 +1318,54 @@ class MainWindow(QMainWindow):
         # in field units). The renderer reads layer.lfo and sweeps them per frame.
         self._register_auto_fields()
 
+    def _build_beat_groups(self, pl):
+        """Tempo-driven modes: groups generated from the config.beat_modes tables."""
+        self._beat_rows = {}            # field -> (slider row, Param)
+        self._beat_srcs = {}            # field -> source combo
+
+        def slider(form, p):
+            row = self._make_slider_row(form, p.label, p.lo, p.hi, round(p.default * p.div),
+                                        self._on_params_changed, auto=p.lfo)
+            for w in row[1:]:
+                w.setToolTip(p.tip)
+            self._beat_rows[p.field] = (row, p)
+            return row
+
+        self._beat_group = QGroupBox("Tempo et réaction")
+        f = QFormLayout(self._beat_group)
+        self._combo_beat_speed = QComboBox()
+        for label, v in SPEEDS:
+            self._combo_beat_speed.addItem(label, v)
+        self._combo_beat_speed.setCurrentIndex(self._combo_beat_speed.findData(1.0))
+        self._combo_beat_speed.setToolTip("Vitesse de l'animation par rapport au tempo (fichier, Link ou BPM)")
+        self._combo_beat_speed.currentIndexChanged.connect(self._on_params_changed)
+        f.addRow("Vitesse", self._combo_beat_speed)
+        for p in BEAT_COMMON:
+            slider(f, p)
+        pl.addWidget(self._beat_group)
+
+        self._beat_groups = {}
+        for mode, m in BEAT_MODES.items():
+            g = self._beat_groups[mode] = QGroupBox(m.name)
+            f = QFormLayout(g)
+            reacts = {r.field + "_amt": r for r in m.reacts}
+            for p in beat_params(m):
+                r = reacts.get(p.field)
+                if r is m.reacts[0]:
+                    head = QLabel("Réaction au son : source et force (×0.01)")
+                    head.setWordWrap(True)
+                    f.addRow(head)
+                row = slider(f, p)
+                if r is not None:
+                    cb = QComboBox()
+                    cb.addItems(SOURCES)
+                    cb.setCurrentIndex(r.src)
+                    cb.setToolTip("Ce qui déclenche l'effet")
+                    cb.currentIndexChanged.connect(self._on_params_changed)
+                    row[2].layout().insertWidget(0, cb)
+                    self._beat_srcs[r.field + "_src"] = cb
+            pl.addWidget(g)
+
     def _register_auto_fields(self):
         table = [
             (self._row_pos_x,      "x",             -2.0, 2.0),
@@ -1392,7 +1444,8 @@ class MainWindow(QMainWindow):
             (self._row_swp_turing, "swp_turing",     0.2, 0.6),
             (self._row_swp_glow,   "swp_glow",       0.0, 2.0),
             (self._row_swp_flow,   "swp_flow",       0.0, 0.2),
-        ]
+        ] + [(row, field, p.lo if p.div == 1 else p.lo / p.div, p.hi if p.div == 1 else p.hi / p.div)
+             for field, (row, p) in self._beat_rows.items()]
         bg_table = [
             (self._row_bg_x,       "x",             -2.0, 2.0),
             (self._row_bg_y,       "y",             -2.0, 2.0),
@@ -1819,6 +1872,14 @@ class MainWindow(QMainWindow):
         self._sl(self._row_swp_glow).setValue(round(layer.swp_glow * 100))
         self._sl(self._row_swp_flow).setValue(int(round(layer.swp_flow * 1000)))
 
+        # tempo-driven modes
+        i = self._combo_beat_speed.findData(float(layer.beat_speed))
+        self._combo_beat_speed.setCurrentIndex(max(i, 0))
+        for name, (row, p) in self._beat_rows.items():
+            self._sl(row).setValue(round(getattr(layer, name) * p.div))
+        for name, cb in self._beat_srcs.items():
+            cb.setCurrentIndex(getattr(layer, name))
+
         # flash
         self._chk_flash.setChecked(layer.flash)
         self._sl(self._row_flash_intensity).setValue(round(layer.flash_intensity * 100))
@@ -1942,6 +2003,12 @@ class MainWindow(QMainWindow):
         layer.swp_turing = self._sl(self._row_swp_turing).value() / 100
         layer.swp_glow = self._sl(self._row_swp_glow).value() / 100
         layer.swp_flow = self._sl(self._row_swp_flow).value() / 1000
+        layer.beat_speed = float(self._combo_beat_speed.currentData())
+        for name, (row, p) in self._beat_rows.items():
+            v = self._sl(row).value()
+            setattr(layer, name, v if p.div == 1 else v / p.div)
+        for name, cb in self._beat_srcs.items():
+            setattr(layer, name, cb.currentIndex())
         layer.flash = self._chk_flash.isChecked()
         layer.flash_intensity = self._sl(self._row_flash_intensity).value() / 100
 
@@ -1973,7 +2040,7 @@ class MainWindow(QMainWindow):
         self._set_row_visible(self._row_pulse,     is_radial)
         self._set_row_visible(self._row_rotation,  has_rotation)
         self._center_group.setVisible(is_halo)
-        self._delay_group.setVisible(viz_type not in (5, 7))
+        self._delay_group.setVisible(viz_type not in (5, 7) and viz_type not in BEAT_MODES)
         self._halo_sine_group.setVisible(is_halo_sine)
         is_halo_circle = viz_type in (6, 16)
         self._peak_group.setVisible(viz_type in _PEAK_MODES)
@@ -1993,6 +2060,9 @@ class MainWindow(QMainWindow):
         self._jul_group.setVisible(viz_type in _JUL_MODES)
         self._eye_group.setVisible(viz_type in _EYE_MODES)
         self._swp_group.setVisible(viz_type in _SWP_MODES)
+        self._beat_group.setVisible(viz_type in BEAT_MODES)
+        for mode, g in self._beat_groups.items():
+            g.setVisible(mode == viz_type)
         self._chk_mirror.setVisible(has_mirror)
         pal_name = self._combo_palette.currentText()
         self._custom_amp_group.setVisible(pal_name == _PERSO_AMP)
